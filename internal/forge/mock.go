@@ -40,6 +40,7 @@ type MockForge struct {
 	CommitTreeFn        func(ctx context.Context, owner, repo, sha string) (string, error)
 	CancelRunsFn        func(ctx context.Context, owner, repo, branch, sha string) (int, error)
 	FailedChecksFn      func(ctx context.Context, owner, repo, sha string) ([]FailedCheck, error)
+	SetPRBaseFn         func(ctx context.Context, owner, repo string, number int64, base string) error
 	IsUpToDateFn        func(ctx context.Context, owner, name, base, headSHA string) (bool, error)
 	CancelAutoMergeFn   func(ctx context.Context, owner, name string, number int64) error
 	RemoveLabelFn       func(ctx context.Context, owner, name string, number int64, label string) error
@@ -67,6 +68,7 @@ var (
 	_ SquashLander       = (*MockForge)(nil)
 	_ RunCanceller       = (*MockForge)(nil)
 	_ FailureReporter    = (*MockForge)(nil)
+	_ Retargeter         = (*MockForge)(nil)
 )
 
 func (m *MockForge) RemoveLabel(ctx context.Context, owner, name string, number int64, label string) error {
@@ -286,6 +288,14 @@ func (m *MockForge) FailedChecks(ctx context.Context, owner, repo, sha string) (
 		return m.FailedChecksFn(ctx, owner, repo, sha)
 	}
 	return nil, nil
+}
+
+func (m *MockForge) SetPRBase(ctx context.Context, owner, repo string, number int64, base string) error {
+	m.record("SetPRBase", owner, repo, number, base)
+	if m.SetPRBaseFn != nil {
+		return m.SetPRBaseFn(ctx, owner, repo, number, base)
+	}
+	return nil
 }
 
 func (m *MockForge) IsUpToDate(ctx context.Context, owner, name, base, headSHA string) (bool, error) {

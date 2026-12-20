@@ -378,8 +378,9 @@ func (e *Engine) Build(ctx context.Context, b *pg.Batch) error {
 		return fmt.Errorf("resolve stacks: %w", err)
 	}
 	isStack := false
+	var members []forge.StackPR
 	if len(entries) == 1 {
-		members, err := e.stackMembers(ctx, &entries[0])
+		members, err = e.stackMembers(ctx, &entries[0])
 		if err != nil {
 			return fmt.Errorf("resolve stacks: %w", err)
 		}
@@ -398,9 +399,13 @@ func (e *Engine) Build(ctx context.Context, b *pg.Batch) error {
 		tip   string
 		steps []forge.MergeStep
 	)
-	if (e.Linear || e.SquashEach) && !isStack {
+	switch {
+	case (e.Linear || e.SquashEach) && !isStack:
 		tip, steps, err = e.buildLinear(ctx, base, entries, branch)
-	} else {
+	case e.SquashEach && isStack:
+		// Lands as one squash merge per member: test exactly that.
+		tip, steps, err = e.buildStackLinear(ctx, base, members, branch)
+	default:
 		heads := make([]string, len(entries))
 		for i := range entries {
 			heads[i] = entries[i].PrHeadSha
@@ -781,7 +786,22 @@ func (e *Engine) landSquashEach(ctx context.Context, b *pg.Batch, entries []pg.Q
 		landed = append(landed, ent.PrNumber)
 	}
 	b.FfRetries = 0
+	if err := e.verifyLandedTree(ctx, b, testedTree, landed); err != nil {
+		return err
+	}
+	slog.Info("batch landed", "batch", b.ID, "prs", landed, "via", "squash-each")
+	return e.next(ctx, b)
+}
 
+// verifyLandedTree checks, after squash merges, that the target's tree is
+// the tested batch commit's. A mismatch (something else changed the target
+// meanwhile) is logged, counted and commented on every landed PR.
+func (e *Engine) verifyLandedTree(ctx context.Context, b *pg.Batch, testedTree string, landed []int64) error {
+	sl, ok := e.Forge.(forge.SquashLander)
+	if !ok {
+		return fmt.Errorf("%w (%s)", ErrNoSquashLander, e.Forge.Kind())
+	}
+	tested := b.BranchSha.String
 	tip, err := e.Forge.BranchSHA(ctx, e.Owner, e.Repo, b.TargetBranch)
 	if err != nil {
 		return fmt.Errorf("read %s after landing: %w", b.TargetBranch, err)
@@ -790,20 +810,19 @@ func (e *Engine) landSquashEach(ctx context.Context, b *pg.Batch, entries []pg.Q
 	if err != nil {
 		return err
 	}
-	if tree != testedTree {
-		slog.Error("batch landed on an untested tree", "batch", b.ID, "branch", b.TargetBranch, "tip", tip,
-			"tree", tree, "tested", tested, "tested_tree", testedTree, "prs", landed)
-		metrics.LandTreeMismatch(e.Forge.Kind(), e.Owner, e.Repo)
-		for _, n := range landed {
-			logutil.WarnIfErr(e.Forge.Comment(ctx, e.Owner, e.Repo, n, fmt.Sprintf(
-				"⚠️ Merged via batch #%d, but `%s` at `%s` now differs from the tested batch commit `%s`: "+
-					"something else changed `%s` while gitea-mq was landing, so this exact state was not tested together.",
-				b.ID, b.TargetBranch, tip, tested, b.TargetBranch)), "post comment failed", "pr", n)
-		}
-	} else {
-		slog.Info("batch landed", "batch", b.ID, "sha", tip, "prs", landed, "via", "squash-each")
+	if tree == testedTree {
+		return nil
 	}
-	return e.next(ctx, b)
+	slog.Error("batch landed on an untested tree", "batch", b.ID, "branch", b.TargetBranch, "tip", tip,
+		"tree", tree, "tested", tested, "tested_tree", testedTree, "prs", landed)
+	metrics.LandTreeMismatch(e.Forge.Kind(), e.Owner, e.Repo)
+	for _, n := range landed {
+		logutil.WarnIfErr(e.Forge.Comment(ctx, e.Owner, e.Repo, n, fmt.Sprintf(
+			"⚠️ Merged via batch #%d, but `%s` at `%s` now differs from the tested batch commit `%s`: "+
+				"something else changed `%s` while gitea-mq was landing, so this exact state was not tested together.",
+			b.ID, b.TargetBranch, tip, tested, b.TargetBranch)), "post comment failed", "pr", n)
+	}
+	return nil
 }
 
 // ejectRefused ejects a PR whose merge the forge refused, quoting the forge.
@@ -978,6 +997,10 @@ func (e *Engine) landStack(ctx context.Context, b *pg.Batch, ent *pg.QueueEntry)
 	if blocked {
 		b.CurrentIds = nil
 		return e.next(ctx, b)
+	}
+	if e.SquashEach {
+		// Each merge is pinned to the head the replay used.
+		return e.landStackSquashEach(ctx, b, ent, members)
 	}
 	// The stack merge lands each member's current head, which must be what
 	// was tested: a member pushed without a restack is not in the build.

@@ -604,3 +604,24 @@ func TestForge_FailedChecks(t *testing.T) {
 		t.Fatalf("integration = %+v, want its output", it)
 	}
 }
+
+func TestForge_SetPRBase(t *testing.T) {
+	srv, f := newTestForge(t)
+	srv.AddPR("org", "app", ghfake.PR{Number: 2, HeadSHA: "sha2", BaseRef: "b1"})
+	rt, ok := f.(forge.Retargeter)
+	if !ok {
+		t.Fatal("github forge cannot retarget PRs")
+	}
+	if err := rt.SetPRBase(context.Background(), "org", "app", 2, "main"); err != nil {
+		t.Fatal(err)
+	}
+	if got := srv.Repo("org", "app").PRs[2].BaseRef; got != "main" {
+		t.Fatalf("base = %q, want main", got)
+	}
+	srv.Repo("org", "app").BaseRefusal = "There are no new commits between base branch 'main' and head branch 'b2'"
+	err := rt.SetPRBase(context.Background(), "org", "app", 2, "main")
+	var refused *forge.MergeRefusedError
+	if !errors.As(err, &refused) || refused.Number != 2 || !strings.Contains(refused.Message, "no new commits") {
+		t.Fatalf("err = %v, want a refusal quoting GitHub", err)
+	}
+}

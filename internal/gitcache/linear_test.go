@@ -291,3 +291,50 @@ func TestBuildLinearBranch_NothingAppliedPushesNothing(t *testing.T) {
 		t.Fatalf("pushes = %d, want 0", n)
 	}
 }
+
+// A stack replays as one commit per member: each member's own commits (from
+// the member below's head) applied onto the replay of the members below.
+func TestBuildLinear_StackOneCommitPerMember(t *testing.T) {
+	origin, work := testutil.NewOriginRepo(t)
+	testutil.Git(t, work, "checkout", "-q", "-b", "s1")
+	h1 := commitAs(t, work, "a.txt", "a\n", "feat: one\n", "ann", "1700000000 +0000")
+	testutil.Git(t, work, "checkout", "-q", "-b", "s2")
+	commitAs(t, work, "b.txt", "b\n", "feat: two, part 1\n", "ben", "1700000100 +0000")
+	h2 := commitAs(t, work, "b.txt", "b2\n", "feat: two, part 2\n", "ben", "1700000200 +0000")
+	testutil.Git(t, work, "checkout", "-q", "-b", "s3")
+	h3 := commitAs(t, work, "c.txt", "c\n", "feat: three\n", "cid", "1700000300 +0000")
+	testutil.Git(t, work, "push", "-q", "origin", "s1", "s2", "s3")
+	testutil.Git(t, work, "checkout", "-q", "main")
+	testutil.CommitFile(t, work, "f", "main moved\n", "main moves on")
+	testutil.Git(t, work, "push", "-q", "origin", "main")
+
+	withCache(t, origin, nil, func(run Run) {
+		tip, steps := BuildLinear(run, "refs/heads/main", []forge.Pick{
+			{Head: h1, Number: 1, Title: "feat: one"},
+			{Head: h2, Number: 2, Title: "feat: two", Since: h1},
+			{Head: h3, Number: 3, Title: "feat: three", Since: h2},
+		})
+		for i, s := range steps {
+			if s.Conflict || s.Err != nil {
+				t.Fatalf("step %d = %+v", i, s)
+			}
+		}
+		log, _ := run("log", "--format=%s|%an|%P", "-3", tip)
+		lines := strings.Split(strings.TrimSpace(log), "\n")
+		want := []string{"feat: three|cid", "feat: two (#2)|ben", "feat: one|ann"}
+		for i, l := range lines {
+			parts := strings.Split(l, "|")
+			if parts[0]+"|"+parts[1] != want[i] || len(strings.Fields(parts[2])) != 1 {
+				t.Fatalf("commit %d = %q, want %q with one parent", i, l, want[i])
+			}
+		}
+		for _, f := range []string{"a.txt", "b.txt", "c.txt", "f"} {
+			if _, err := run("cat-file", "-e", tip+":"+f); err != nil {
+				t.Fatalf("%s missing from the stack's tip", f)
+			}
+		}
+		if b, _ := run("cat-file", "-p", tip+":b.txt"); b != "b2\n" {
+			t.Fatalf("b.txt = %q", b)
+		}
+	})
+}

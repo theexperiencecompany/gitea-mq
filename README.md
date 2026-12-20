@@ -205,7 +205,13 @@ tested batch commit's tree.
 - If the final tree differs (something else changed the target meanwhile),
   every PR in the batch gets a comment and
   `gitea_mq_land_tree_mismatches_total` counts it.
-- Stacks keep GitHub's stack merge and its fast-forward fallback.
+- A stack is tested on the same replay, one commit per member (each from
+  the member below's head), and lands bottom-up: each member is retargeted
+  onto the target (`PATCH /pulls/{n}` base) and squash-merged pinned to its
+  tested head, so every member shows as merged with one commit. A refused
+  member stops the landing with GitHub's message: members below it stay
+  merged, none above it lands. The same tree check follows. With
+  `fast-forward` landing, stacks keep GitHub's stack merge and its fallback.
 
 On the merge-API build (without linear history), GitHub's 409 counts as a
 conflict only when it says "Merge conflict". A 409 for a missing `workflows`

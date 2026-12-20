@@ -32,6 +32,7 @@ var (
 	_ forge.SquashLander       = (*githubForge)(nil)
 	_ forge.RunCanceller       = (*githubForge)(nil)
 	_ forge.FailureReporter    = (*githubForge)(nil)
+	_ forge.Retargeter         = (*githubForge)(nil)
 )
 
 type githubForge struct {
@@ -394,6 +395,26 @@ func (f *githubForge) FailedChecks(ctx context.Context, owner, name, sha string)
 	}
 	slices.SortFunc(out, func(a, b forge.FailedCheck) int { return strings.Compare(a.Name, b.Name) })
 	return out, nil
+}
+
+// SetPRBase changes the PR's base branch, e.g. a stack member onto the target
+// once the member below merged. GitHub's refusal (422, e.g. no commits left
+// against the new base) comes back as *forge.MergeRefusedError.
+func (f *githubForge) SetPRBase(ctx context.Context, owner, name string, number int64, base string) error {
+	c, err := f.app.ClientForRepo(owner, name)
+	if err != nil {
+		return err
+	}
+	_, resp, err := c.PullRequests.Edit(ctx, owner, name, int(number),
+		&gh.PullRequest{Base: &gh.PullRequestBranch{Ref: gh.Ptr(base)}})
+	if err == nil {
+		return nil
+	}
+	var ghErr *gh.ErrorResponse
+	if resp != nil && errors.As(err, &ghErr) && resp.StatusCode >= 400 && resp.StatusCode < 500 {
+		return &forge.MergeRefusedError{Number: number, Status: resp.StatusCode, Message: ghErr.Message}
+	}
+	return fmt.Errorf("retarget PR #%d onto %s: %w", number, base, err)
 }
 
 // CancelRuns cancels the unfinished GitHub Actions runs of sha on branch. The

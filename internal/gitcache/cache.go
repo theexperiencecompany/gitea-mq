@@ -243,7 +243,7 @@ func ExitCode(err error) int {
 // merge-tree's report. A merge commit is created even when fast-forward would
 // be possible, so CI always sees the combined result (like merge --no-ff).
 func MergeCommit(run Run, base, head, msg string) (sha, conflictOut string, err error) {
-	tree, conflictOut, err := mergeTree(run, base, head)
+	tree, conflictOut, err := mergeTree(run, base, head, "")
 	if err != nil || tree == "" {
 		return "", conflictOut, err
 	}
@@ -254,10 +254,15 @@ func MergeCommit(run Run, base, head, msg string) (sha, conflictOut string, err 
 	return strings.TrimSpace(commit), "", nil
 }
 
-// mergeTree writes the three-way merge of base and head (merge base found by
-// git) and returns its tree, or "" plus merge-tree's report on a conflict.
-func mergeTree(run Run, base, head string) (tree, conflictOut string, err error) {
-	out, err := run("merge-tree", "--write-tree", base, head)
+// mergeTree writes the three-way merge of base and head and returns its tree,
+// or "" plus merge-tree's report on a conflict. The merge base is mergeBase,
+// or the one git finds when empty.
+func mergeTree(run Run, base, head, mergeBase string) (tree, conflictOut string, err error) {
+	args := []string{"merge-tree", "--write-tree"}
+	if mergeBase != "" {
+		args = append(args, "--merge-base="+mergeBase)
+	}
+	out, err := run(append(args, base, head)...)
 	if err != nil {
 		// merge-tree exits 1 on content conflicts and >1 on real errors.
 		if ExitCode(err) == 1 {

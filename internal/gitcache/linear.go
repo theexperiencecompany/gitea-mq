@@ -52,14 +52,20 @@ func Replay(run Run, base string, p forge.Pick) (sha string, conflict bool, err 
 	if err != nil {
 		return "", false, err
 	}
-	all, err := revList(run, "--reverse", baseSHA+".."+p.Head)
+	// A stack member's own commits start at the member below's head, whose
+	// changes the replay below already applied.
+	from := baseSHA
+	if p.Since != "" {
+		from = p.Since
+	}
+	all, err := revList(run, "--reverse", from+".."+p.Head)
 	if err != nil {
 		return "", false, err
 	}
 	if len(all) == 0 {
 		return "", false, fmt.Errorf("%s is already contained in the target", short(p.Head))
 	}
-	own, err := revList(run, "--reverse", "--no-merges", baseSHA+".."+p.Head)
+	own, err := revList(run, "--reverse", "--no-merges", from+".."+p.Head)
 	if err != nil {
 		return "", false, err
 	}
@@ -67,7 +73,7 @@ func Replay(run Run, base string, p forge.Pick) (sha string, conflict bool, err 
 		return "", false, fmt.Errorf("%s has only merge commits on top of the target", short(p.Head))
 	}
 
-	tree, _, err := mergeTree(run, baseSHA, p.Head)
+	tree, _, err := mergeTree(run, baseSHA, p.Head, p.Since)
 	if err != nil {
 		return "", false, fmt.Errorf("merge %s: %w", short(p.Head), err)
 	}

@@ -40,11 +40,14 @@ type MergeStacker interface {
 	StackMerges(ctx context.Context, owner, repo, base string, heads []string, branch string) (tip string, steps []MergeStep, err error)
 }
 
-// Pick is one PR replayed onto a linear batch branch.
+// Pick is one PR replayed onto a linear batch branch. Since, for a stack
+// member, is the head of the member below: the member's own commits start
+// there. Empty means everything the head has that the target lacks.
 type Pick struct {
 	Head   string
 	Number int64
 	Title  string
+	Since  string
 }
 
 // LinearBuilder is optionally implemented by forges that can build a batch
@@ -123,6 +126,13 @@ func FailedConclusion(conclusion string) bool {
 		return true
 	}
 	return false
+}
+
+// Retargeter is optionally implemented by forges that can change a PR's base
+// branch (GitHub), so a stack member can merge into the target once the one
+// below it has. A refusal is a *MergeRefusedError.
+type Retargeter interface {
+	SetPRBase(ctx context.Context, owner, repo string, number int64, base string) error
 }
 
 func (e *PushDeniedError) Error() string {
