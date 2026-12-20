@@ -69,11 +69,7 @@ func (e *Engine) failsFast(name string, c forge.Check) bool {
 	if !e.FailFast || c.App != forge.GithubActionsApp || slices.Contains(e.FailFastIgnore, name) {
 		return false
 	}
-	switch c.Conclusion {
-	case "failure", "timed_out", "startup_failure":
-		return true
-	}
-	return false
+	return forge.FailedConclusion(c.Conclusion)
 }
 
 // cancelRuns stops the failed build's CI runs that are still going, so they

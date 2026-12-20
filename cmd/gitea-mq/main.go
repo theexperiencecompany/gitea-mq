@@ -144,6 +144,7 @@ func run() error {
 		BatchSquashEach:     cfg.BatchLand == config.LandSquashEach,
 		FailFast:            cfg.FailFast,
 		FailFastIgnore:      cfg.FailFastIgnore,
+		EjectHint:           cfg.EjectHint,
 		BisectMaxSteps:      cfg.BisectMaxSteps,
 	})
 

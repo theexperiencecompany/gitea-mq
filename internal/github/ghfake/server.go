@@ -58,6 +58,15 @@ type CheckRun struct {
 	DetailsURL string
 	Output     struct{ Title, Summary string }
 	App        string // app slug, e.g. "github-actions"
+	// Annotations feeds GET /check-runs/{id}/annotations.
+	Annotations []Annotation
+}
+
+type Annotation struct {
+	Path      string
+	StartLine int
+	Level     string // notice, warning, failure
+	Message   string
 }
 
 type WorkflowRun struct {
@@ -339,6 +348,7 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST "+apiV3+"/repos/{o}/{r}/check-runs", s.hCreateCheckRun)
 	mux.HandleFunc("PATCH "+apiV3+"/repos/{o}/{r}/check-runs/{id}", s.hUpdateCheckRun)
 	mux.HandleFunc("GET "+apiV3+"/repos/{o}/{r}/commits/{sha}/check-runs", s.hListCheckRuns)
+	mux.HandleFunc("GET "+apiV3+"/repos/{o}/{r}/check-runs/{id}/annotations", s.hListAnnotations)
 	mux.HandleFunc("GET "+apiV3+"/repos/{o}/{r}/commits/{sha}/statuses", s.hListStatuses)
 
 	// Git refs / branches.
@@ -678,6 +688,28 @@ func (s *Server) hUpdateCheckRun(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	http.NotFound(w, r)
+}
+
+func (s *Server) hListAnnotations(w http.ResponseWriter, r *http.Request) {
+	rp, ok := s.repoOr404(w, r)
+	if !ok {
+		return
+	}
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := []any{}
+	for _, runs := range rp.CheckRuns {
+		for _, cr := range runs {
+			if cr.ID != id {
+				continue
+			}
+			for _, a := range cr.Annotations {
+				out = append(out, map[string]any{"path": a.Path, "start_line": a.StartLine, "annotation_level": a.Level, "message": a.Message})
+			}
+		}
+	}
+	writeJSON(w, 200, out)
 }
 
 func (s *Server) hListCheckRuns(w http.ResponseWriter, r *http.Request) {

@@ -48,6 +48,7 @@ type Deps struct {
 	BatchSquashEach     bool
 	FailFast            bool
 	FailFastIgnore      []string
+	EjectHint           string
 	BisectMaxSteps      int
 }
 
@@ -128,6 +129,7 @@ func (r *RepoRegistry) Add(ctx context.Context, ref forge.RepoRef) error {
 			SquashEach:     r.deps.BatchSquashEach,
 			FailFast:       r.deps.FailFast,
 			FailFastIgnore: r.deps.FailFastIgnore,
+			EjectHint:      r.deps.EjectHint,
 			BisectMaxSteps: r.deps.BisectMaxSteps,
 			CheckTimeout:   r.deps.CheckTimeout,
 			FallbackChecks: r.deps.FallbackChecks,

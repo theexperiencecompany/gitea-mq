@@ -25,7 +25,7 @@ the multi-arch image `ghcr.io/theexperiencecompany/gitea-mq:<full commit sha>`
 2. In `.env` set `GITEA_MQ_BATCH_LAND=squash-each` (PRs land through GitHub's
    squash merge and show as merged; the batch is tested on the linear build)
    or `GITEA_MQ_BATCH_LINEAR=true` (fast-forward of the linear build), and keep
-   `GITEA_MQ_BATCH_JOIN_WINDOW=3m` (and `GITEA_MQ_BATCH_MAX=5`,
+   `GITEA_MQ_BATCH_JOIN_WINDOW=3m`, `GITEA_MQ_EJECT_HINT` set to ``Reproduce: `mise ci:status {pr}` `` (and `GITEA_MQ_BATCH_MAX=5`,
    `GITEA_MQ_SKIP_QUEUE_IF_UP_TO_DATE=false`).
 3. In `docker-compose.yml` set
    `image: ghcr.io/theexperiencecompany/gitea-mq:<sha>` (the package must be
@@ -130,6 +130,7 @@ Variables marked `/ _FILE` can instead be read from the file named by
 | `GITEA_MQ_BATCH_MAX` | no | `1` | Max PRs tested together as one batch. `1` = batching off (legacy behaviour). `0` = everything currently queued |
 | `GITEA_MQ_FAIL_FAST` | no | `false` | Fail a testing batch on its first failed GitHub Actions job instead of waiting for the required checks. See [Fail fast](#fail-fast) |
 | `GITEA_MQ_FAIL_FAST_IGNORE` | no | (empty) | Comma-separated check-run names that never trip `GITEA_MQ_FAIL_FAST` |
+| `GITEA_MQ_EJECT_HINT` | no | (empty) | A line added to every failed-check ejection comment; `{pr}` becomes the PR number, e.g. ``Reproduce: `mise ci:status {pr}` `` |
 | `GITEA_MQ_BATCH_LAND` | no | `fast-forward` | How a green batch lands: `fast-forward` the target to the tested commit, or `squash-each` (merge each PR through the forge's squash merge so it shows as merged). Needs `GITEA_MQ_BATCH_MAX` ≠ 1. See [Squash-each landing](#squash-each-landing) |
 | `GITEA_MQ_BATCH_LINEAR` | no | `false` | Build each batch as one commit per PR on the target tip instead of merge commits, pushed once; the target gets linear history. Needs `GITEA_MQ_BATCH_MAX` ≠ 1. See [Linear history](#linear-history) |
 | `GITEA_MQ_BATCH_JOIN_WINDOW` | no | `0` | A Go duration (e.g. `2m`). PRs queued while the current batch has been building for less than this join it: the batch branch is rebuilt with them and CI restarts. `0` = off, later PRs wait for the next batch. Needs `GITEA_MQ_BATCH_MAX` ≠ 1 |
@@ -223,6 +224,11 @@ on the poll, so a missed webhook still fails fast. The failed build's runs
 still going are cancelled, which needs the App's **Actions: Read and write**
 permission; without it gitea-mq logs that and carries on. Counted per check in
 `gitea_mq_batch_fail_fast_total{check}`.
+
+A PR removed for a red build gets a comment naming each failed GitHub Actions
+job on the build, linked, with its first five failure annotations
+(`path:line: message`, then "+N more"), or else the job's output title and
+summary. Without any it names the check that decided the build, as before.
 
 Trade-offs and prerequisites:
 

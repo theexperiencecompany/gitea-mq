@@ -374,6 +374,10 @@ func TestLoad_FailFast(t *testing.T) {
 	if cfg, err = Load(); err != nil || !cfg.FailFast || !slices.Equal(cfg.FailFastIgnore, []string{"react-doctor", "selfhost-e2e"}) {
 		t.Fatalf("FailFast = %v, ignore %q, err %v", cfg.FailFast, cfg.FailFastIgnore, err)
 	}
+	t.Setenv("GITEA_MQ_EJECT_HINT", "Reproduce: `mise ci:status {pr}`")
+	if cfg, err = Load(); err != nil || cfg.EjectHint != "Reproduce: `mise ci:status {pr}`" {
+		t.Fatalf("EjectHint = %q, err %v", cfg.EjectHint, err)
+	}
 	t.Setenv("GITEA_MQ_FAIL_FAST", "sometimes")
 	if _, err := Load(); err == nil {
 		t.Fatal("expected an error for a non-boolean GITEA_MQ_FAIL_FAST")

@@ -100,6 +100,33 @@ type RunCanceller interface {
 	CancelRuns(ctx context.Context, owner, repo, branch, sha string) (int, error)
 }
 
+// FailedCheck is a CI job that failed on a commit and what it reported:
+// up to the requested number of failure findings ("path:line: message") with
+// the count left out, else its output title and summary.
+type FailedCheck struct {
+	Name, URL      string
+	Findings       []string
+	MoreFindings   int
+	Title, Summary string
+}
+
+// FailureReporter is optionally implemented by forges that can say which CI
+// jobs failed on a commit and why (GitHub Actions check runs and their
+// annotations), so an ejection can tell the author what to fix.
+type FailureReporter interface {
+	FailedChecks(ctx context.Context, owner, repo, sha string, maxFindings int) ([]FailedCheck, error)
+}
+
+// FailedConclusion reports whether a check run conclusion is a failure of the
+// job itself. cancelled is not: cancels and superseded runs produce it.
+func FailedConclusion(conclusion string) bool {
+	switch conclusion {
+	case "failure", "timed_out", "startup_failure":
+		return true
+	}
+	return false
+}
+
 func (e *PushDeniedError) Error() string {
 	return fmt.Sprintf("forge: push to %s denied: %s", e.Branch, e.Message)
 }

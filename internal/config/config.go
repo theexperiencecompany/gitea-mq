@@ -46,6 +46,7 @@ type Config struct {
 	BatchLand           string // LandFastForward or LandSquashEach
 	FailFast            bool
 	FailFastIgnore      []string
+	EjectHint           string
 	BisectMaxSteps      int
 	RefreshInterval     time.Duration
 	DiscoveryInterval   time.Duration
@@ -213,6 +214,7 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 	cfg.FailFastIgnore = parseNames("GITEA_MQ_FAIL_FAST_IGNORE")
+	cfg.EjectHint = os.Getenv("GITEA_MQ_EJECT_HINT")
 	cfg.BisectMaxSteps, err = parseInt("GITEA_MQ_BISECT_MAX_STEPS", 0, 0)
 	if err != nil {
 		return nil, err

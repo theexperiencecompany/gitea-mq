@@ -3,6 +3,7 @@ package github_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -555,5 +556,47 @@ func TestForge_CancelRuns(t *testing.T) {
 	var perm *forge.MissingPermissionError
 	if !errors.As(err, &perm) || perm.Permission != "actions" {
 		t.Fatalf("err = %v, want a missing actions permission", err)
+	}
+}
+
+func TestForge_FailedChecks(t *testing.T) {
+	srv, f := newTestForge(t)
+	ann := func(n int) []ghfake.Annotation {
+		var out []ghfake.Annotation
+		for i := range n {
+			out = append(out, ghfake.Annotation{Path: "apps/api/x.py", StartLine: i + 1, Level: "failure", Message: fmt.Sprintf("assert %d", i)})
+		}
+		return out
+	}
+	srv.Repo("org", "app").CheckRuns["sha1"] = []*ghfake.CheckRun{
+		{
+			ID: 1, Name: "lint-python", Status: "completed", Conclusion: "failure", App: "github-actions", DetailsURL: "https://ci/1",
+			Annotations: append([]ghfake.Annotation{{Path: "a.py", StartLine: 3, Level: "warning", Message: "style"}}, ann(7)...),
+		},
+		{
+			ID: 2, Name: "test-python (integration)", Status: "completed", Conclusion: "timed_out", App: "github-actions", DetailsURL: "https://ci/2",
+			Output: struct{ Title, Summary string }{"Timed out", "The job exceeded 40 minutes."},
+		},
+		{ID: 3, Name: "unit-a", Status: "completed", Conclusion: "success", App: "github-actions"},
+		{ID: 4, Name: "SonarCloud", Status: "completed", Conclusion: "failure", App: "sonarqubecloud"},
+		{ID: 5, Name: "quality-gate", Status: "completed", Conclusion: "cancelled", App: "github-actions"},
+	}
+	fr, ok := f.(forge.FailureReporter)
+	if !ok {
+		t.Fatal("github forge does not report failed checks")
+	}
+	got, err := fr.FailedChecks(context.Background(), "org", "app", "sha1", 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].Name != "lint-python" || got[1].Name != "test-python (integration)" {
+		t.Fatalf("failed checks = %+v, want the two failed Actions jobs", got)
+	}
+	lint := got[0]
+	if lint.URL != "https://ci/1" || len(lint.Findings) != 5 || lint.MoreFindings != 2 || lint.Findings[0] != "apps/api/x.py:1: assert 0" {
+		t.Fatalf("lint = %+v, want 5 failure annotations and +2", lint)
+	}
+	if it := got[1]; len(it.Findings) != 0 || it.Title != "Timed out" || it.Summary != "The job exceeded 40 minutes." {
+		t.Fatalf("integration = %+v, want its output", it)
 	}
 }

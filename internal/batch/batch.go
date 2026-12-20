@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -81,6 +82,9 @@ type Engine struct {
 	// checks; check runs named in FailFastIgnore never trip it.
 	FailFast       bool
 	FailFastIgnore []string
+	// EjectHint is a line appended to every failed-check ejection comment,
+	// with {pr} replaced by the PR number (e.g. how to reproduce locally).
+	EjectHint string
 
 	// MergedPoll controls ensureMergedOrClose. Defaults: 200ms × 50 = 10s.
 	MergedPollInterval time.Duration
@@ -1119,6 +1123,62 @@ func (e *Engine) stackNotMergedComment(ctx context.Context, base string, members
 	return b.String()
 }
 
+// maxFindings caps the findings quoted per failed job in an eject comment.
+const maxFindings = 5
+
+// checkFailedComment tells the author of a PR ejected for a red build what
+// failed: each failed CI job on the build, linked, with its first findings or
+// else its output. Without any it names the check that decided the build.
+func (e *Engine) checkFailedComment(ctx context.Context, b *pg.Batch, pr int64, failedCheck, targetURL string) string {
+	var checks []forge.FailedCheck
+	if fr, ok := e.Forge.(forge.FailureReporter); ok {
+		var err error
+		if checks, err = fr.FailedChecks(ctx, e.Owner, e.Repo, b.BranchSha.String, maxFindings); err != nil {
+			slog.Warn("list failed checks for eject comment", "batch", b.ID, "sha", b.BranchSha.String, "error", err)
+		}
+	}
+	var c strings.Builder
+	if len(checks) == 0 {
+		ref := failedCheck
+		if targetURL != "" {
+			ref = fmt.Sprintf("[%s](%s)", failedCheck, targetURL)
+		}
+		c.WriteString("❌ Removed from merge queue: Check failed: " + ref)
+	} else {
+		fmt.Fprintf(&c, "❌ Removed from merge queue: these jobs failed on `%s`:\n", b.BranchSha.String)
+		for _, fc := range checks {
+			fmt.Fprintf(&c, "\n- [%s](%s)", fc.Name, fc.URL)
+			if len(fc.Findings) == 0 {
+				if out := checkOutput(fc); out != "" {
+					c.WriteString(": " + out)
+				}
+			}
+			for _, f := range fc.Findings {
+				fmt.Fprintf(&c, "\n  - `%s`", f)
+			}
+			if fc.MoreFindings > 0 {
+				fmt.Fprintf(&c, "\n  - +%d more", fc.MoreFindings)
+			}
+		}
+	}
+	if e.EjectHint != "" {
+		c.WriteString("\n\n" + strings.ReplaceAll(e.EjectHint, "{pr}", strconv.FormatInt(pr, 10)))
+	}
+	return c.String()
+}
+
+// checkOutput is a failed job's output title and the first line of its
+// summary, kept to one short line.
+func checkOutput(fc forge.FailedCheck) string {
+	summary, _, _ := strings.Cut(strings.TrimSpace(fc.Summary), "\n")
+	parts := slices.DeleteFunc([]string{strings.TrimSpace(fc.Title), summary}, func(s string) bool { return s == "" })
+	out := strings.Join(parts, ": ")
+	if r := []rune(out); len(r) > 200 {
+		out = string(r[:200]) + "…"
+	}
+	return out
+}
+
 // HandleFail bisects: split current, push the second half, rebuild the first.
 // A failing singleton is ejected with the failed check attributed.
 func (e *Engine) HandleFail(ctx context.Context, b *pg.Batch, failedCheck, targetURL string) error {
@@ -1128,13 +1188,9 @@ func (e *Engine) HandleFail(ctx context.Context, b *pg.Batch, failedCheck, targe
 	if len(b.CurrentIds) == 1 {
 		entries, _ := e.Queue.GetEntriesByIDs(ctx, b.CurrentIds)
 		if len(entries) == 1 {
-			ref := failedCheck
-			if targetURL != "" {
-				ref = fmt.Sprintf("[%s](%s)", failedCheck, targetURL)
-			}
 			e.eject(ctx, b, &entries[0], metrics.ReasonCheckFailed, pg.CheckStateFailure,
 				"Check failed: "+failedCheck,
-				"❌ Removed from merge queue: Check failed: "+ref)
+				e.checkFailedComment(ctx, b, entries[0].PrNumber, failedCheck, targetURL))
 		}
 		b.CurrentIds = nil
 		return e.next(ctx, b)

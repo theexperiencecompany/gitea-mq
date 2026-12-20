@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 
@@ -29,6 +30,7 @@ var (
 	_ forge.LinearBuilder      = (*githubForge)(nil)
 	_ forge.SquashLander       = (*githubForge)(nil)
 	_ forge.RunCanceller       = (*githubForge)(nil)
+	_ forge.FailureReporter    = (*githubForge)(nil)
 )
 
 type githubForge struct {
@@ -352,6 +354,45 @@ func mergeHead(ctx context.Context, c *gh.Client, owner, name, branch, headSHA s
 		return "", false, fmt.Errorf("merge %s into %s: %w", headSHA, branch, err)
 	}
 	return commit.GetSHA(), false, nil
+}
+
+// FailedChecks lists the GitHub Actions check runs on sha that failed, with
+// their failure-level annotations (the first maxFindings), else their output.
+func (f *githubForge) FailedChecks(ctx context.Context, owner, name, sha string, maxFindings int) ([]forge.FailedCheck, error) {
+	c, err := f.app.ClientForRepo(owner, name)
+	if err != nil {
+		return nil, err
+	}
+	var out []forge.FailedCheck
+	opts := &gh.ListCheckRunsOptions{ListOptions: gh.ListOptions{PerPage: 100}}
+	for cr, err := range c.Checks.ListCheckRunsForRefIter(ctx, owner, name, sha, opts) {
+		if err != nil {
+			return nil, fmt.Errorf("list check runs of %s: %w", sha, err)
+		}
+		if cr.GetApp().GetSlug() != forge.GithubActionsApp || !forge.FailedConclusion(cr.GetConclusion()) {
+			continue
+		}
+		fc := forge.FailedCheck{
+			Name: cr.GetName(), URL: cr.GetDetailsURL(),
+			Title: cr.GetOutput().GetTitle(), Summary: cr.GetOutput().GetSummary(),
+		}
+		for a, err := range c.Checks.ListCheckRunAnnotationsIter(ctx, owner, name, cr.GetID(), &gh.ListOptions{PerPage: 100}) {
+			if err != nil {
+				return nil, fmt.Errorf("list annotations of check run %d: %w", cr.GetID(), err)
+			}
+			if a.GetAnnotationLevel() != "failure" {
+				continue
+			}
+			if len(fc.Findings) == maxFindings {
+				fc.MoreFindings++
+				continue
+			}
+			fc.Findings = append(fc.Findings, fmt.Sprintf("%s:%d: %s", a.GetPath(), a.GetStartLine(), a.GetMessage()))
+		}
+		out = append(out, fc)
+	}
+	slices.SortFunc(out, func(a, b forge.FailedCheck) int { return strings.Compare(a.Name, b.Name) })
+	return out, nil
 }
 
 // CancelRuns cancels the unfinished GitHub Actions runs of sha on branch. The
