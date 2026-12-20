@@ -43,6 +43,10 @@ type Deps struct {
 	// SkipQueueIfUpToDate skips the merge-branch CI run when the head PR
 	// already contains the target tip: its own green CI covered the same tree.
 	SkipQueueIfUpToDate bool
+	// RequeueOnPush keeps the merge label and auto-merge of a queued PR that
+	// gets new commits: it leaves the queue (and its batch) and re-enters at
+	// the new head once that head's checks pass.
+	RequeueOnPush bool
 	// CheckTimeout is how long a PR may sit in "testing" without a check
 	// status before we abandon it. Without this, a CI server that loses a
 	// build (e.g. a restart) leaves the head-of-queue stuck forever since
@@ -128,6 +132,28 @@ func removePR(ctx context.Context, deps *Deps, result *PollResult, entry *pg.Que
 
 	slog.Info(opts.logMsg, append([]any{"pr", entry.PrNumber}, opts.logAttrs...)...)
 	return nil
+}
+
+// pushedOpts is how a queued PR that got new commits leaves the queue: by
+// default its merge intent is withdrawn; with RequeueOnPush it is kept, so
+// enqueueLabeledPRs brings the PR back at its new head once that is green.
+func pushedOpts(deps *Deps, entry *pg.QueueEntry, newHead string) removeOpts {
+	if !deps.RequeueOnPush {
+		return removeOpts{
+			reason:       metrics.ReasonPushed,
+			cancelIntent: true,
+			comment:      "⚠️ Removed from merge queue: new commits were pushed. Please re-schedule the merge.",
+			advance:      true,
+			logMsg:       "removed PR due to new push",
+		}
+	}
+	return removeOpts{
+		reason:   metrics.ReasonPushed,
+		comment:  batch.RequeueComment(entry.ActiveBatchID.Int64),
+		advance:  true,
+		logMsg:   "PR left the queue after a new push; it re-enters once its checks pass",
+		logAttrs: []any{"old_head", entry.PrHeadSha, "new_head", newHead, "batch", entry.ActiveBatchID.Int64},
+	}
 }
 
 func (deps *Deps) isPriority(pr *forge.PR) bool {
@@ -656,13 +682,7 @@ func reconcileEntries(ctx context.Context, deps *Deps, result *PollResult, openP
 			},
 			{
 				when: pr.HeadSHA != "" && pr.HeadSHA != entry.PrHeadSha,
-				opts: removeOpts{
-					reason:       metrics.ReasonPushed,
-					cancelIntent: true,
-					comment:      "⚠️ Removed from merge queue: new commits were pushed. Please re-schedule the merge.",
-					advance:      true,
-					logMsg:       "removed PR due to new push",
-				},
+				opts: pushedOpts(deps, &entry, pr.HeadSHA),
 			},
 			{
 				when: !pr.AutoMergeEnabled && !labeled,

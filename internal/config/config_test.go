@@ -378,6 +378,10 @@ func TestLoad_FailFast(t *testing.T) {
 	if cfg, err = Load(); err != nil || cfg.EjectHint != "Reproduce: `mise ci:status {pr}`" {
 		t.Fatalf("EjectHint = %q, err %v", cfg.EjectHint, err)
 	}
+	t.Setenv("GITEA_MQ_REQUEUE_ON_PUSH", "true")
+	if cfg, err = Load(); err != nil || !cfg.RequeueOnPush {
+		t.Fatalf("RequeueOnPush = %v, err %v", cfg.RequeueOnPush, err)
+	}
 	t.Setenv("GITEA_MQ_FAIL_FAST", "sometimes")
 	if _, err := Load(); err == nil {
 		t.Fatal("expected an error for a non-boolean GITEA_MQ_FAIL_FAST")

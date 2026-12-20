@@ -147,6 +147,7 @@ func run() error {
 		FailFast:            cfg.FailFast,
 		FailFastIgnore:      cfg.FailFastIgnore,
 		EjectHint:           cfg.EjectHint,
+		RequeueOnPush:       cfg.RequeueOnPush,
 		BisectMaxSteps:      cfg.BisectMaxSteps,
 	})
 

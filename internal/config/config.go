@@ -48,6 +48,7 @@ type Config struct {
 	FailFast            bool
 	FailFastIgnore      []string
 	EjectHint           string
+	RequeueOnPush       bool
 	BisectMaxSteps      int
 	RefreshInterval     time.Duration
 	DiscoveryInterval   time.Duration
@@ -223,6 +224,10 @@ func Load() (*Config, error) {
 	}
 	cfg.FailFastIgnore = parseNames("GITEA_MQ_FAIL_FAST_IGNORE")
 	cfg.EjectHint = os.Getenv("GITEA_MQ_EJECT_HINT")
+	cfg.RequeueOnPush, err = parseBool("GITEA_MQ_REQUEUE_ON_PUSH", false)
+	if err != nil {
+		return nil, err
+	}
 	cfg.BisectMaxSteps, err = parseInt("GITEA_MQ_BISECT_MAX_STEPS", 0, 0)
 	if err != nil {
 		return nil, err

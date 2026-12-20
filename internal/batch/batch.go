@@ -88,6 +88,9 @@ type Engine struct {
 	// lands only after that one landed exactly as tested. 1 (or 0) is one
 	// batch at a time.
 	Parallel int
+	// RequeueOnPush keeps the merge intent of a PR whose head moved under
+	// a landing: it leaves the batch and re-enters at its new head.
+	RequeueOnPush bool
 	// EjectHint is a line appended to every failed-check ejection comment,
 	// with {pr} replaced by the PR number (e.g. how to reproduce locally).
 	EjectHint string
@@ -757,7 +760,11 @@ func (e *Engine) landSquashEach(ctx context.Context, b *pg.Batch, entries []pg.Q
 			if _, err := sl.SquashMerge(ctx, e.Owner, e.Repo, ent.PrNumber, ent.PrHeadSha); err != nil {
 				var refused *forge.MergeRefusedError
 				if errors.As(err, &refused) {
-					return e.stopSquashLanding(ctx, b, landed, ent, entries[i+1:], refused)
+					pushed, err := e.headMoved(ctx, ent)
+					if err != nil {
+						return err
+					}
+					return e.stopSquashLanding(ctx, b, landed, ent, entries[i+1:], refused, pushed)
 				}
 				slog.Error("batch squash merge failed; landing paused", "batch", b.ID, "pr", ent.PrNumber,
 					"landed", landed, "error", err)
@@ -830,11 +837,42 @@ func refusal(err error) *forge.MergeRefusedError {
 	return nil
 }
 
+// headMoved reports whether ent's PR has commits pushed after it was tested.
+func (e *Engine) headMoved(ctx context.Context, ent *pg.QueueEntry) (bool, error) {
+	pr, err := e.Forge.GetPR(ctx, e.Owner, e.Repo, ent.PrNumber)
+	if err != nil {
+		return false, fmt.Errorf("read PR #%d: %w", ent.PrNumber, err)
+	}
+	return pr != nil && pr.HeadSHA != "" && pr.HeadSHA != ent.PrHeadSha, nil
+}
+
+// RequeueComment tells the author of a PR that got new commits while queued
+// (RequeueOnPush) that it left batchID (0: the queue) and comes back by
+// itself.
+func RequeueComment(batchID int64) string {
+	left := "left the merge queue"
+	if batchID != 0 {
+		left = fmt.Sprintf("left batch #%d", batchID)
+	}
+	return "New commits pushed: this PR " + left + " and re-enters the queue once the new commit's checks pass."
+}
+
+// dropPushed takes a PR whose head moved out of the batch but keeps its
+// merge intent, so the poller re-enqueues it at the new head once green.
+func (e *Engine) dropPushed(ctx context.Context, b *pg.Batch, ent *pg.QueueEntry) {
+	merge.SkipPendingMirroredChecks(ctx, e.Forge, e.Owner, e.Repo, ent.PrHeadSha)
+	logutil.WarnIfErr(e.Forge.Comment(ctx, e.Owner, e.Repo, ent.PrNumber, RequeueComment(b.ID)), "post comment failed", "pr", ent.PrNumber)
+	// The next SaveBatch deletes EjectedIds from the queue.
+	b.EjectedIds = append(b.EjectedIds, ent.ID)
+	metrics.Dequeued(e.Forge.Kind(), e.Owner, e.Repo, ent, metrics.ReasonPushed)
+	slog.Info("PR left the batch after a new push; it re-enters once its checks pass", "batch", b.ID, "pr", ent.PrNumber)
+}
+
 // stopSquashLanding ejects the PR whose merge the forge refused and sends the
 // members after it back to be retested on the target as it now stands.
-func (e *Engine) stopSquashLanding(ctx context.Context, b *pg.Batch, landed []int64, ent *pg.QueueEntry, rest []pg.QueueEntry, refused *forge.MergeRefusedError) error {
+func (e *Engine) stopSquashLanding(ctx context.Context, b *pg.Batch, landed []int64, ent *pg.QueueEntry, rest []pg.QueueEntry, refused *forge.MergeRefusedError, pushed bool) error {
 	slog.Error("batch landing stopped: merge refused", "batch", b.ID, "pr", ent.PrNumber, "status", refused.Status,
-		"message", refused.Message, "permission", refused.Permission, "landed", landed, "retesting", prNumbers(rest))
+		"message", refused.Message, "permission", refused.Permission, "pushed", pushed, "landed", landed, "retesting", prNumbers(rest))
 	already := "nothing"
 	if len(landed) > 0 {
 		refs := make([]string, len(landed))
@@ -843,7 +881,11 @@ func (e *Engine) stopSquashLanding(ctx context.Context, b *pg.Batch, landed []in
 		}
 		already = strings.Join(refs, ", ")
 	}
-	e.ejectRefused(ctx, b, ent, refused, fmt.Sprintf("\n\nAlready landed from batch #%d: %s.", b.ID, already))
+	if pushed && e.RequeueOnPush {
+		e.dropPushed(ctx, b, ent)
+	} else {
+		e.ejectRefused(ctx, b, ent, refused, fmt.Sprintf("\n\nAlready landed from batch #%d: %s.", b.ID, already))
+	}
 	b.CurrentIds = ids(rest)
 	if len(rest) == 0 {
 		return e.next(ctx, b)
@@ -936,6 +978,21 @@ func (e *Engine) landStack(ctx context.Context, b *pg.Batch, ent *pg.QueueEntry)
 	if blocked {
 		b.CurrentIds = nil
 		return e.next(ctx, b)
+	}
+	// The stack merge lands each member's current head, which must be what
+	// was tested: a member pushed without a restack is not in the build.
+	for _, m := range members {
+		in, err := e.Forge.IsUpToDate(ctx, e.Owner, e.Repo, m.HeadSHA, b.BranchSha.String)
+		if err != nil {
+			return fmt.Errorf("check #%d is in the tested commit: %w", m.Number, err)
+		}
+		if !in {
+			e.eject(ctx, b, ent, metrics.ReasonPushed, pg.CheckStateError, "A stack member changed since it was tested",
+				fmt.Sprintf("⚠️ Removed from merge queue: #%d's head `%s` is not in the tested commit `%s`, so it has commits that were never tested "+
+					"with this stack. Restack the stack (`gh stack rebase`), push, then re-schedule.", m.Number, m.HeadSHA, b.BranchSha.String))
+			b.CurrentIds = nil
+			return e.next(ctx, b)
+		}
 	}
 
 	statusHeads, err := e.landedStatusHeads(ctx, []pg.QueueEntry{*ent})

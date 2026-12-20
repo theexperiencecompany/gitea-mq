@@ -160,8 +160,9 @@ func TestLabeledStackLandsViaStackMergeOnce(t *testing.T) {
 			{Number: 1, HeadSHA: "sha1"}, {Number: 2, HeadSHA: "sha2"},
 		}}, nil
 	}
+	// The tested build (the up-to-date top, sha2) contains both member heads.
 	mock.IsUpToDateFn = func(_ context.Context, _, _, base, head string) (bool, error) {
-		return base == "main" && head == "sha2", nil
+		return head == "sha2" && (base == "main" || base == "sha1" || base == "sha2"), nil
 	}
 	mock.GetRequiredChecksFn = func(context.Context, string, string, string) ([]string, error) {
 		return []string{"ci"}, nil
