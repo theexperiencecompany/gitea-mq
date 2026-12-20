@@ -82,6 +82,7 @@ Variables marked `/ _FILE` can instead be read from the file named by
 | `GITEA_MQ_PRIORITY_LABEL` | no | - | PRs carrying this label are tested ahead of unlabelled ones, without interrupting running tests |
 | `GITEA_MQ_LABEL_PREFIX` | no | `mq/` | Prefix of the queue state labels set on PRs (see [Queue labels](#queue-labels)); set to `none` to disable |
 | `GITEA_MQ_BATCH_MAX` | no | `1` | Max PRs tested together as one batch. `1` = batching off (legacy behaviour). `0` = everything currently queued |
+| `GITEA_MQ_BATCH_LAND` | no | `fast-forward` | How a green batch lands: `fast-forward` the target to the tested commit, or `squash-each` (merge each PR through the forge's squash merge so it shows as merged). Needs `GITEA_MQ_BATCH_MAX` ≠ 1. See [Squash-each landing](#squash-each-landing) |
 | `GITEA_MQ_BATCH_LINEAR` | no | `false` | Build each batch as one commit per PR on the target tip instead of merge commits, pushed once; the target gets linear history. Needs `GITEA_MQ_BATCH_MAX` ≠ 1. See [Linear history](#linear-history) |
 | `GITEA_MQ_BISECT_MAX_STEPS` | no | `0` | Cap on CI builds spent bisecting one batch. `0` = unlimited |
 | `GITEA_MQ_REFRESH_INTERVAL` | no | `10s` | Dashboard auto-refresh interval |
@@ -125,6 +126,32 @@ fast-forwarded to exactly that tested SHA, as before.
   always rebuilt.
 - GitHub needs no extra setup beyond the permission above: git runs over
   HTTPS with the App's installation token, in `GITEA_MQ_CACHE_DIR`.
+
+### Squash-each landing
+
+With `GITEA_MQ_BATCH_LAND=squash-each` (GitHub), a batch is tested on a
+linear build as above, and when it is green each PR is merged in queue order
+with GitHub's own squash merge (`PUT /pulls/{n}/merge`, `merge_method=squash`,
+pinned to the tested head), so every PR gets GitHub's Merged badge and the
+target one squash commit per PR. Afterwards the target's tree must equal the
+tested batch commit's tree.
+
+- Each merged PR is recorded at once, and a PR the forge already reports as
+  merged is never merged again, so a retry after a crash or a transient error
+  never lands one twice; the rest is then retested on the new target.
+- A refused merge stops the landing: that PR is removed with GitHub's message
+  quoted (`merge_refused`, or `missing_permission` for a PR that changes
+  `.github/workflows/` while the App lacks **Workflows: Read and write**), and
+  the PRs after it are retested on top of what landed.
+- If the final tree differs (something else changed the target meanwhile),
+  every PR in the batch gets a comment and
+  `gitea_mq_land_tree_mismatches_total` counts it.
+- Stacks keep GitHub's stack merge and its fast-forward fallback.
+
+On the merge-API build (without linear history), GitHub's 409 counts as a
+conflict only when it says "Merge conflict". A 409 for a missing `workflows`
+permission removes that PR with `missing_permission`; any other error fails
+the whole build, which is retried, so nobody is ejected for it.
 
 Trade-offs and prerequisites:
 
@@ -356,9 +383,10 @@ batch gauges additionally carry the target `branch`.
 | `gitea_mq_queue_oldest_entry_timestamp_seconds{branch}` | gauge | Enqueue time of the oldest entry (only while the branch queue is non-empty) |
 | `gitea_mq_live_batches{branch,state}` | gauge | Live batches per target branch and `forming`/`testing` state |
 | `gitea_mq_prs_enqueued_total` | counter | PRs added to the queue |
-| `gitea_mq_prs_dequeued_total{reason}` | counter | PRs that left the queue: `merged`, `closed`, `retargeted`, `pushed`, `cancelled`, `draft`, `blocked`, `check_failed`, `timeout`, `success_timeout`, `conflict`, `error`, `not_landed` (the forge accepted a landing that never showed up), `not_mergeable` (a stack member was blocked before its merge), `push_rejected` (the forge refused a linear batch push of this PR) |
+| `gitea_mq_prs_dequeued_total{reason}` | counter | PRs that left the queue: `merged`, `closed`, `retargeted`, `pushed`, `cancelled`, `draft`, `blocked`, `check_failed`, `timeout`, `success_timeout`, `conflict`, `error`, `not_landed` (the forge accepted a landing that never showed up), `not_mergeable` (a stack member was blocked before its merge), `push_rejected` (the forge refused a linear batch push of this PR), `merge_refused` and `missing_permission` (the forge refused this PR's merge) |
 | `gitea_mq_merged_pr_queue_duration_seconds` | histogram | Enqueue-to-merge time for merged PRs |
 | `gitea_mq_batch_builds_total` | counter | Batch branches built, including bisection rebuilds |
+| `gitea_mq_land_tree_mismatches_total` | counter | Squash-each landings that left the target on a tree other than the tested one |
 | `gitea_mq_batch_build_errors_total` | counter | Batch builds that failed as a whole (clone, fetch, push) and are retried on the next tick |
 
 Gauges are read from the database on each scrape. A branch appears once it has

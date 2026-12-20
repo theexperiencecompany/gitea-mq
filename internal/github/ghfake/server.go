@@ -97,7 +97,16 @@ type Repo struct {
 	// Missing entries default to 0 (head up to date with base).
 	BehindBy map[string]int
 	// ConflictOn[head] makes POST /merges with that head return 409.
-	ConflictOn      map[string]bool
+	ConflictOn map[string]bool
+	// MergeRefusal[head] makes POST /merges return 409 with that message,
+	// which is not GitHub's "Merge conflict".
+	MergeRefusal map[string]string
+	// SquashMerges records PUT /pulls/{n}/merge requests; SquashRefusal[n]
+	// answers one with an error instead. Trees maps commits to their tree
+	// for GET /git/commits/{sha} (default "tree-of-<sha>").
+	SquashMerges    []SquashRequest
+	SquashRefusal   map[int64]Refusal
+	Trees           map[string]string
 	Labels          map[string]bool
 	LabelCreates    int
 	LabelsForbidden bool
@@ -140,6 +149,16 @@ type Repo struct {
 
 	LabelEvents map[int64][]LabelEvent
 	Permissions map[string]string
+}
+
+type SquashRequest struct {
+	Number      int64
+	Method, SHA string
+}
+
+type Refusal struct {
+	Status  int
+	Message string
 }
 
 type LabelEvent struct {
@@ -316,6 +335,8 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST "+apiV3+"/repos/{o}/{r}/merges", s.hMerge)
 	mux.HandleFunc("GET "+apiV3+"/repos/{o}/{r}/stacks", s.hListStacks)
 	mux.HandleFunc("PUT "+apiV3+"/repos/{o}/{r}/pulls/{n}/merge-async", s.hMergeAsync)
+	mux.HandleFunc("PUT "+apiV3+"/repos/{o}/{r}/pulls/{n}/merge", s.hMergePR)
+	mux.HandleFunc("GET "+apiV3+"/repos/{o}/{r}/git/commits/{sha}", s.hGetCommit)
 	mux.HandleFunc("GET "+apiV3+"/repos/{o}/{r}/pulls/{n}/merge-async/{uuid}", s.hMergeAsyncResult)
 	mux.HandleFunc("DELETE "+apiV3+"/repos/{o}/{r}/issues/{n}/labels/{l}", s.hRemoveLabel)
 	mux.HandleFunc("POST "+apiV3+"/repos/{o}/{r}/issues/{n}/labels", s.hAddLabels)
@@ -807,6 +828,10 @@ func (s *Server) hMerge(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 409, map[string]any{"message": "Merge conflict"})
 		return
 	}
+	if msg, ok := rp.MergeRefusal[body.Head]; ok {
+		writeJSON(w, 409, map[string]any{"message": msg})
+		return
+	}
 	if _, ok := rp.Refs[body.Base]; !ok {
 		http.NotFound(w, r)
 		return
@@ -881,6 +906,62 @@ func (s *Server) hMergeAsync(w http.ResponseWriter, r *http.Request) {
 		status = "pending"
 	}
 	writeJSON(w, 202, map[string]any{"status": status, "details": map[string]any{"message": "boom", "uuid": uuid}})
+}
+
+// hMergePR is the classic merge endpoint: the head must match sha, then the
+// PR lands as one commit on its base.
+func (s *Server) hMergePR(w http.ResponseWriter, r *http.Request) {
+	rp, ok := s.repoOr404(w, r)
+	if !ok {
+		return
+	}
+	n, _ := strconv.ParseInt(r.PathValue("n"), 10, 64)
+	var body struct {
+		SHA         string `json:"sha"`
+		MergeMethod string `json:"merge_method"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := rp.PRs[n]
+	if p == nil {
+		http.NotFound(w, r)
+		return
+	}
+	rp.SquashMerges = append(rp.SquashMerges, SquashRequest{Number: n, Method: body.MergeMethod, SHA: body.SHA})
+	if ref, ok := rp.SquashRefusal[n]; ok {
+		writeJSON(w, ref.Status, map[string]any{"message": ref.Message})
+		return
+	}
+	if body.SHA != "" && body.SHA != p.HeadSHA {
+		writeJSON(w, 409, map[string]any{"message": "Head branch was modified. Review and try the merge again."})
+		return
+	}
+	if p.Merged || p.State != "open" {
+		writeJSON(w, 405, map[string]any{"message": "Pull Request is not mergeable"})
+		return
+	}
+	base := rp.Refs[p.BaseRef]
+	sha := fmt.Sprintf("squash(%s,#%d)", base, n)
+	rp.Parents[sha] = []string{base}
+	rp.Refs[p.BaseRef] = sha
+	p.Merged, p.State = true, "closed"
+	writeJSON(w, 200, map[string]any{"sha": sha, "merged": true, "message": "Pull Request successfully merged"})
+}
+
+func (s *Server) hGetCommit(w http.ResponseWriter, r *http.Request) {
+	rp, ok := s.repoOr404(w, r)
+	if !ok {
+		return
+	}
+	sha := r.PathValue("sha")
+	s.mu.Lock()
+	tree, ok := rp.Trees[sha]
+	s.mu.Unlock()
+	if !ok {
+		tree = "tree-of-" + sha
+	}
+	writeJSON(w, 200, map[string]any{"sha": sha, "tree": map[string]any{"sha": tree}})
 }
 
 func (s *Server) hMergeAsyncResult(w http.ResponseWriter, r *http.Request) {

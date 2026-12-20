@@ -66,6 +66,7 @@ func run() error {
 		"check_timeout", cfg.CheckTimeout,
 		"batch_max", cfg.BatchMax,
 		"batch_linear", cfg.BatchLinear,
+		"batch_land", cfg.BatchLand,
 	)
 
 	// Graceful shutdown context.
@@ -136,6 +137,7 @@ func run() error {
 		SkipQueueIfUpToDate: cfg.SkipQueueIfUpToDate,
 		BatchMax:            cfg.BatchMax,
 		BatchLinear:         cfg.BatchLinear,
+		BatchSquashEach:     cfg.BatchLand == config.LandSquashEach,
 		BisectMaxSteps:      cfg.BisectMaxSteps,
 	})
 

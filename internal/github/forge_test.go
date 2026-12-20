@@ -410,3 +410,102 @@ func TestForge_MergeBlockers(t *testing.T) {
 		t.Fatalf("blockers without thread rule = %v, %v", got, err)
 	}
 }
+
+// Production, batch 14: after one real conflict, GitHub answered 409 for PRs
+// that merge cleanly. Only a 409 that says "Merge conflict" is a conflict;
+// anything else is an error, so the batch is retried instead of ejecting.
+func TestForge_MergeInto_Non409ConflictMessageIsAnError(t *testing.T) {
+	srv, f := newTestForge(t)
+	repo := srv.Repo("org", "app")
+	repo.Refs["gitea-mq/batch/1"] = "base"
+	repo.MergeRefusal = map[string]string{"sha-flaky": "Base branch was modified. Review and try the merge again."}
+	ctx := context.Background()
+
+	_, conflict, err := f.MergeInto(ctx, "org", "app", "gitea-mq/batch/1", "sha-flaky")
+	if conflict || err == nil || !strings.Contains(err.Error(), "Base branch was modified") {
+		t.Fatalf("conflict=%v err=%v, want an error quoting GitHub", conflict, err)
+	}
+	_, conflict, err = f.CreateMergeBranch(ctx, "org", "app", "main", "sha-flaky", "gitea-mq/batch/2")
+	if conflict || err == nil {
+		t.Fatalf("CreateMergeBranch conflict=%v err=%v, want an error", conflict, err)
+	}
+}
+
+func TestForge_SquashMerge(t *testing.T) {
+	srv, f := newTestForge(t)
+	repo := srv.Repo("org", "app")
+	srv.AddPR("org", "app", ghfake.PR{Number: 1, HeadSHA: "sha1", BaseRef: "main"})
+	srv.AddPR("org", "app", ghfake.PR{Number: 2, HeadSHA: "sha2", BaseRef: "main"})
+	srv.AddPR("org", "app", ghfake.PR{Number: 3, HeadSHA: "sha3", BaseRef: "main"})
+	repo.SquashRefusal = map[int64]ghfake.Refusal{
+		2: {Status: 403, Message: "refusing to allow a GitHub App to create or update workflow `.github/workflows/ci.yml` without `workflows` permission"},
+		3: {Status: 405, Message: "Repository rule violations found\n\nA conversation must be resolved before this pull request can be merged."},
+	}
+	sl, ok := f.(forge.SquashLander)
+	if !ok {
+		t.Fatal("github forge cannot squash-merge")
+	}
+	ctx := context.Background()
+
+	sha, err := sl.SquashMerge(ctx, "org", "app", 1, "sha1")
+	if err != nil || sha == "" || repo.Refs["main"] != sha || !repo.PRs[1].Merged {
+		t.Fatalf("SquashMerge = %q, %v; main=%q merged=%v", sha, err, repo.Refs["main"], repo.PRs[1].Merged)
+	}
+	if got := repo.SquashMerges; len(got) != 1 || got[0].Method != "squash" || got[0].SHA != "sha1" {
+		t.Fatalf("merge requests = %+v, want squash pinned to the head", got)
+	}
+	if tree, err := sl.CommitTree(ctx, "org", "app", sha); err != nil || tree == "" {
+		t.Fatalf("CommitTree = %q, %v", tree, err)
+	}
+
+	// The head moved since it was tested.
+	if _, err := sl.SquashMerge(ctx, "org", "app", 1, "stale"); err == nil {
+		t.Fatal("merging a stale head must fail")
+	}
+
+	var refused *forge.MergeRefusedError
+	_, err = sl.SquashMerge(ctx, "org", "app", 2, "sha2")
+	if !errors.As(err, &refused) || refused.Permission != "workflows" || !strings.Contains(refused.Message, "workflows") {
+		t.Fatalf("workflow PR: err = %v (%+v), want a refusal naming the workflows permission", err, refused)
+	}
+	_, err = sl.SquashMerge(ctx, "org", "app", 3, "sha3")
+	if !errors.As(err, &refused) || refused.Permission != "" || !strings.Contains(refused.Message, "conversation must be resolved") {
+		t.Fatalf("rule violation: err = %v (%+v)", err, refused)
+	}
+}
+
+// Production, batch 14, reproduced with the App's token: POST /merges for a
+// PR that changes .github/workflows/* answers 409 with this body.
+const workflowsRefusal = "refusing to allow a GitHub App to create or update workflow `.github/workflows/ci.yml` without `workflows` permission"
+
+func TestForge_MergeAPIWorkflowsRefusalIsAMissingPermission(t *testing.T) {
+	srv, f := newTestForge(t)
+	repo := srv.Repo("org", "app")
+	repo.Refs["gitea-mq/batch/1"] = "base"
+	repo.MergeRefusal = map[string]string{"sha-wf": workflowsRefusal}
+	ctx := context.Background()
+
+	for name, merge := range map[string]func() (string, bool, error){
+		"MergeInto": func() (string, bool, error) { return f.MergeInto(ctx, "org", "app", "gitea-mq/batch/1", "sha-wf") },
+		"CreateMergeBranch": func() (string, bool, error) {
+			return f.CreateMergeBranch(ctx, "org", "app", "main", "sha-wf", "gitea-mq/batch/2")
+		},
+	} {
+		_, conflict, err := merge()
+		var refused *forge.MergeRefusedError
+		if conflict || !errors.As(err, &refused) || refused.Permission != "workflows" || refused.Status != 409 || refused.Message != workflowsRefusal {
+			t.Fatalf("%s: conflict=%v err=%v refused=%+v", name, conflict, err, refused)
+		}
+	}
+}
+
+func TestForge_SquashMergeWorkflowsRefusal409(t *testing.T) {
+	srv, f := newTestForge(t)
+	srv.AddPR("org", "app", ghfake.PR{Number: 4, HeadSHA: "sha4", BaseRef: "main"})
+	srv.Repo("org", "app").SquashRefusal = map[int64]ghfake.Refusal{4: {Status: 409, Message: workflowsRefusal}}
+	_, err := f.(forge.SquashLander).SquashMerge(context.Background(), "org", "app", 4, "sha4")
+	var refused *forge.MergeRefusedError
+	if !errors.As(err, &refused) || refused.Permission != "workflows" || refused.Message != workflowsRefusal {
+		t.Fatalf("err = %v (%+v)", err, refused)
+	}
+}

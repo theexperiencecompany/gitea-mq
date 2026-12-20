@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -26,6 +27,7 @@ var (
 	_ forge.MergeBlockerFinder = (*githubForge)(nil)
 	_ forge.MergeResulter      = (*githubForge)(nil)
 	_ forge.LinearBuilder      = (*githubForge)(nil)
+	_ forge.SquashLander       = (*githubForge)(nil)
 )
 
 type githubForge struct {
@@ -319,6 +321,11 @@ func (f *githubForge) CreateMergeBranch(ctx context.Context, owner, name, base, 
 // mergeHead merges headSHA into branch via the repo merge API. It returns the
 // merge commit SHA, or an empty SHA when GitHub answers 204 (head already
 // contained in branch), or conflict=true on a 409.
+//
+// GitHub also answers 409 for other reasons than a content conflict (seen
+// for PRs that merge cleanly right after a real conflict), so only a 409 whose
+// message says "merge conflict" counts as one; any other is an error and the
+// whole build is retried.
 func mergeHead(ctx context.Context, c *gh.Client, owner, name, branch, headSHA string) (string, bool, error) {
 	commit, resp, err := c.Repositories.Merge(ctx, owner, name, &gh.RepositoryMergeRequest{
 		Base: gh.Ptr(branch),
@@ -326,11 +333,66 @@ func mergeHead(ctx context.Context, c *gh.Client, owner, name, branch, headSHA s
 	})
 	if err != nil {
 		if resp != nil && resp.StatusCode == http.StatusConflict {
-			return "", true, nil
+			var ghErr *gh.ErrorResponse
+			msg := ""
+			if errors.As(err, &ghErr) {
+				msg = ghErr.Message
+			}
+			if strings.Contains(strings.ToLower(msg), "merge conflict") {
+				return "", true, nil
+			}
+			if perm := missingPermission(msg); perm != "" {
+				return "", false, &forge.MergeRefusedError{Status: resp.StatusCode, Message: msg, Permission: perm}
+			}
+			slog.Warn("github: merges API answered 409 without a merge conflict", "head", headSHA, "branch", branch, "message", msg)
 		}
 		return "", false, fmt.Errorf("merge %s into %s: %w", headSHA, branch, err)
 	}
 	return commit.GetSHA(), false, nil
+}
+
+// missingPermission names the App permission a GitHub refusal says is
+// missing, e.g. "... without `workflows` permission" for a PR that changes
+// .github/workflows/*; "" for any other refusal.
+func missingPermission(msg string) string {
+	if strings.Contains(msg, "without `workflows` permission") {
+		return "workflows"
+	}
+	return ""
+}
+
+// SquashMerge lands the PR with GitHub's squash merge, pinned to headSHA, so
+// it shows as merged and the base gets GitHub's usual squash commit.
+func (f *githubForge) SquashMerge(ctx context.Context, owner, name string, number int64, headSHA string) (string, error) {
+	c, err := f.app.ClientForRepo(owner, name)
+	if err != nil {
+		return "", err
+	}
+	res, resp, err := c.PullRequests.Merge(ctx, owner, name, int(number), "",
+		&gh.PullRequestOptions{MergeMethod: "squash", SHA: headSHA})
+	if err == nil {
+		return res.GetSHA(), nil
+	}
+	var ghErr *gh.ErrorResponse
+	if resp != nil && errors.As(err, &ghErr) && resp.StatusCode >= 400 && resp.StatusCode < 500 {
+		return "", &forge.MergeRefusedError{
+			Number: number, Status: resp.StatusCode, Message: ghErr.Message,
+			Permission: missingPermission(ghErr.Message),
+		}
+	}
+	return "", fmt.Errorf("squash-merge PR #%d: %w", number, err)
+}
+
+func (f *githubForge) CommitTree(ctx context.Context, owner, name, sha string) (string, error) {
+	c, err := f.app.ClientForRepo(owner, name)
+	if err != nil {
+		return "", err
+	}
+	commit, _, err := c.Git.GetCommit(ctx, owner, name, sha)
+	if err != nil {
+		return "", fmt.Errorf("get commit %s: %w", sha, err)
+	}
+	return commit.GetTree().GetSHA(), nil
 }
 
 func (f *githubForge) MergeInto(ctx context.Context, owner, name, branch, headSHA string) (string, bool, error) {

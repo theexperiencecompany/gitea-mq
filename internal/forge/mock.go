@@ -36,6 +36,8 @@ type MockForge struct {
 	MergeBlockersFn     func(ctx context.Context, owner, name, base string, numbers []int64) (map[int64][]string, error)
 	LastMergeResultFn   func(ctx context.Context, owner, name string, number int64) (*MergeResult, error)
 	BuildLinearFn       func(ctx context.Context, owner, repo, base string, picks []Pick, branch string) (string, []MergeStep, error)
+	SquashMergeFn       func(ctx context.Context, owner, repo string, number int64, headSHA string) (string, error)
+	CommitTreeFn        func(ctx context.Context, owner, repo, sha string) (string, error)
 	IsUpToDateFn        func(ctx context.Context, owner, name, base, headSHA string) (bool, error)
 	CancelAutoMergeFn   func(ctx context.Context, owner, name string, number int64) error
 	RemoveLabelFn       func(ctx context.Context, owner, name string, number int64, label string) error
@@ -60,6 +62,7 @@ var (
 	_ MergeBlockerFinder = (*MockForge)(nil)
 	_ MergeResulter      = (*MockForge)(nil)
 	_ LinearBuilder      = (*MockForge)(nil)
+	_ SquashLander       = (*MockForge)(nil)
 )
 
 func (m *MockForge) RemoveLabel(ctx context.Context, owner, name string, number int64, label string) error {
@@ -247,6 +250,22 @@ func (m *MockForge) BuildLinear(ctx context.Context, owner, repo, base string, p
 		return m.BuildLinearFn(ctx, owner, repo, base, picks, branch)
 	}
 	return "", make([]MergeStep, len(picks)), nil
+}
+
+func (m *MockForge) SquashMerge(ctx context.Context, owner, repo string, number int64, headSHA string) (string, error) {
+	m.record("SquashMerge", owner, repo, number, headSHA)
+	if m.SquashMergeFn != nil {
+		return m.SquashMergeFn(ctx, owner, repo, number, headSHA)
+	}
+	return "", nil
+}
+
+func (m *MockForge) CommitTree(ctx context.Context, owner, repo, sha string) (string, error) {
+	m.record("CommitTree", owner, repo, sha)
+	if m.CommitTreeFn != nil {
+		return m.CommitTreeFn(ctx, owner, repo, sha)
+	}
+	return "", nil
 }
 
 func (m *MockForge) IsUpToDate(ctx context.Context, owner, name, base, headSHA string) (bool, error) {

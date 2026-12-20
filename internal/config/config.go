@@ -13,6 +13,15 @@ import (
 	"github.com/Mic92/gitea-mq/internal/forge"
 )
 
+// Landing modes of GITEA_MQ_BATCH_LAND.
+const (
+	// LandFastForward fast-forwards the target to the tested batch commit.
+	LandFastForward = "fast-forward"
+	// LandSquashEach squash-merges each member through the forge in queue
+	// order, so every PR shows as merged.
+	LandSquashEach = "squash-each"
+)
+
 // Config holds all configuration for the gitea-mq service.
 type Config struct {
 	Gitea  *GiteaConfig  // nil if unconfigured
@@ -33,6 +42,7 @@ type Config struct {
 	SkipQueueIfUpToDate bool
 	BatchMax            int
 	BatchLinear         bool
+	BatchLand           string // LandFastForward or LandSquashEach
 	BisectMaxSteps      int
 	RefreshInterval     time.Duration
 	DiscoveryInterval   time.Duration
@@ -189,6 +199,16 @@ func Load() (*Config, error) {
 	}
 	if cfg.BatchLinear && cfg.BatchMax == 1 {
 		return nil, errors.New("GITEA_MQ_BATCH_LINEAR needs batching: set GITEA_MQ_BATCH_MAX to 0 or above 1")
+	}
+	cfg.BatchLand = envOrDefault("GITEA_MQ_BATCH_LAND", LandFastForward)
+	switch cfg.BatchLand {
+	case LandFastForward:
+	case LandSquashEach:
+		if cfg.BatchMax == 1 {
+			return nil, errors.New("GITEA_MQ_BATCH_LAND=squash-each needs batching: set GITEA_MQ_BATCH_MAX to 0 or above 1")
+		}
+	default:
+		return nil, fmt.Errorf("GITEA_MQ_BATCH_LAND: unknown mode %q (want %q or %q)", cfg.BatchLand, LandFastForward, LandSquashEach)
 	}
 	cfg.BisectMaxSteps, err = parseInt("GITEA_MQ_BISECT_MAX_STEPS", 0, 0)
 	if err != nil {

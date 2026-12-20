@@ -318,3 +318,25 @@ func TestLoad_BatchLinear(t *testing.T) {
 		t.Fatalf("BATCH_MAX=1 with linear: err = %v", err)
 	}
 }
+
+func TestLoad_BatchLand(t *testing.T) {
+	setEnv(t, giteaEnv)
+	t.Setenv("GITEA_MQ_BATCH_MAX", "5")
+	cfg, err := Load()
+	if err != nil || cfg.BatchLand != LandFastForward {
+		t.Fatalf("default BatchLand = %q, err %v", cfg.BatchLand, err)
+	}
+	t.Setenv("GITEA_MQ_BATCH_LAND", "squash-each")
+	if cfg, err = Load(); err != nil || cfg.BatchLand != LandSquashEach {
+		t.Fatalf("BatchLand = %q, err %v", cfg.BatchLand, err)
+	}
+	t.Setenv("GITEA_MQ_BATCH_LAND", "rebase")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "GITEA_MQ_BATCH_LAND") {
+		t.Fatalf("unknown mode: err = %v", err)
+	}
+	t.Setenv("GITEA_MQ_BATCH_LAND", "squash-each")
+	t.Setenv("GITEA_MQ_BATCH_MAX", "1")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "GITEA_MQ_BATCH_LAND") {
+		t.Fatalf("BATCH_MAX=1 with squash-each: err = %v", err)
+	}
+}

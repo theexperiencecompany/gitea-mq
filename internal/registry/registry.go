@@ -44,6 +44,7 @@ type Deps struct {
 	SkipQueueIfUpToDate bool
 	BatchMax            int
 	BatchLinear         bool
+	BatchSquashEach     bool
 	BisectMaxSteps      int
 }
 
@@ -120,6 +121,7 @@ func (r *RepoRegistry) Add(ctx context.Context, ref forge.RepoRef) error {
 			ExternalURL:    r.deps.ExternalURL,
 			BatchMax:       r.deps.BatchMax,
 			Linear:         r.deps.BatchLinear,
+			SquashEach:     r.deps.BatchSquashEach,
 			BisectMaxSteps: r.deps.BisectMaxSteps,
 			CheckTimeout:   r.deps.CheckTimeout,
 			FallbackChecks: r.deps.FallbackChecks,
