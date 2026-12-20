@@ -128,6 +128,8 @@ Variables marked `/ _FILE` can instead be read from the file named by
 | `GITEA_MQ_PRIORITY_LABEL` | no | - | PRs carrying this label are tested ahead of unlabelled ones, without interrupting running tests |
 | `GITEA_MQ_LABEL_PREFIX` | no | `mq/` | Prefix of the queue state labels set on PRs (see [Queue labels](#queue-labels)); set to `none` to disable |
 | `GITEA_MQ_BATCH_MAX` | no | `1` | Max PRs tested together as one batch. `1` = batching off (legacy behaviour). `0` = everything currently queued |
+| `GITEA_MQ_FAIL_FAST` | no | `false` | Fail a testing batch on its first failed GitHub Actions job instead of waiting for the required checks. See [Fail fast](#fail-fast) |
+| `GITEA_MQ_FAIL_FAST_IGNORE` | no | (empty) | Comma-separated check-run names that never trip `GITEA_MQ_FAIL_FAST` |
 | `GITEA_MQ_BATCH_LAND` | no | `fast-forward` | How a green batch lands: `fast-forward` the target to the tested commit, or `squash-each` (merge each PR through the forge's squash merge so it shows as merged). Needs `GITEA_MQ_BATCH_MAX` ≠ 1. See [Squash-each landing](#squash-each-landing) |
 | `GITEA_MQ_BATCH_LINEAR` | no | `false` | Build each batch as one commit per PR on the target tip instead of merge commits, pushed once; the target gets linear history. Needs `GITEA_MQ_BATCH_MAX` ≠ 1. See [Linear history](#linear-history) |
 | `GITEA_MQ_BATCH_JOIN_WINDOW` | no | `0` | A Go duration (e.g. `2m`). PRs queued while the current batch has been building for less than this join it: the batch branch is rebuilt with them and CI restarts. `0` = off, later PRs wait for the next batch. Needs `GITEA_MQ_BATCH_MAX` ≠ 1 |
@@ -206,6 +208,21 @@ On the merge-API build (without linear history), GitHub's 409 counts as a
 conflict only when it says "Merge conflict". A 409 for a missing `workflows`
 permission removes that PR with `missing_permission`; any other error fails
 the whole build, which is retried, so nobody is ejected for it.
+
+### Fail fast
+
+With `GITEA_MQ_FAIL_FAST=true`, a GitHub Actions check run (app
+`github-actions`) on the batch commit that concludes `failure`, `timed_out`
+or `startup_failure` fails the batch at once: it takes the usual red path
+(bisect, eject the culprit, land the rest) instead of waiting for a gate check
+that only reports after the slowest job. This assumes every Actions job on a
+batch branch must pass. `cancelled` does not count (gitea-mq's own cancels and
+superseded runs produce it), nor do other apps' checks or commit statuses;
+names in `GITEA_MQ_FAIL_FAST_IGNORE` never trip it. It works on the webhook and
+on the poll, so a missed webhook still fails fast. The failed build's runs
+still going are cancelled, which needs the App's **Actions: Read and write**
+permission; without it gitea-mq logs that and carries on. Counted per check in
+`gitea_mq_batch_fail_fast_total{check}`.
 
 Trade-offs and prerequisites:
 
@@ -440,6 +457,7 @@ batch gauges additionally carry the target `branch`.
 | `gitea_mq_prs_dequeued_total{reason}` | counter | PRs that left the queue: `merged`, `closed`, `retargeted`, `pushed`, `cancelled`, `draft`, `blocked`, `check_failed`, `timeout`, `success_timeout`, `conflict`, `error`, `not_landed` (the forge accepted a landing that never showed up), `not_mergeable` (a stack member was blocked before its merge), `push_rejected` (the forge refused a linear batch push of this PR), `merge_refused` and `missing_permission` (the forge refused this PR's merge) |
 | `gitea_mq_merged_pr_queue_duration_seconds` | histogram | Enqueue-to-merge time for merged PRs |
 | `gitea_mq_batch_builds_total` | counter | Batch branches built, including bisection rebuilds |
+| `gitea_mq_batch_fail_fast_total{check}` | counter | Batches failed early by their first failed GitHub Actions job (`GITEA_MQ_FAIL_FAST`) |
 | `gitea_mq_land_tree_mismatches_total` | counter | Squash-each landings that left the target on a tree other than the tested one |
 | `gitea_mq_batch_build_errors_total` | counter | Batch builds that failed as a whole (clone, fetch, push) and are retried on the next tick |
 

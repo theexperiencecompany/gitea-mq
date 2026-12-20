@@ -4,6 +4,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -359,5 +360,22 @@ func TestLoad_BatchLand(t *testing.T) {
 	t.Setenv("GITEA_MQ_BATCH_MAX", "1")
 	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "GITEA_MQ_BATCH_LAND") {
 		t.Fatalf("BATCH_MAX=1 with squash-each: err = %v", err)
+	}
+}
+
+func TestLoad_FailFast(t *testing.T) {
+	setEnv(t, giteaEnv)
+	cfg, err := Load()
+	if err != nil || cfg.FailFast || len(cfg.FailFastIgnore) != 0 {
+		t.Fatalf("defaults: %v %v, err %v", cfg.FailFast, cfg.FailFastIgnore, err)
+	}
+	t.Setenv("GITEA_MQ_FAIL_FAST", "true")
+	t.Setenv("GITEA_MQ_FAIL_FAST_IGNORE", " react-doctor, selfhost-e2e ,,")
+	if cfg, err = Load(); err != nil || !cfg.FailFast || !slices.Equal(cfg.FailFastIgnore, []string{"react-doctor", "selfhost-e2e"}) {
+		t.Fatalf("FailFast = %v, ignore %q, err %v", cfg.FailFast, cfg.FailFastIgnore, err)
+	}
+	t.Setenv("GITEA_MQ_FAIL_FAST", "sometimes")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected an error for a non-boolean GITEA_MQ_FAIL_FAST")
 	}
 }

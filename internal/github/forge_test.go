@@ -509,3 +509,51 @@ func TestForge_SquashMergeWorkflowsRefusal409(t *testing.T) {
 		t.Fatalf("err = %v (%+v)", err, refused)
 	}
 }
+
+func TestForge_GetCheckStatesKeepsAppAndConclusion(t *testing.T) {
+	srv, f := newTestForge(t)
+	srv.Repo("org", "app").CheckRuns["sha1"] = []*ghfake.CheckRun{
+		{ID: 1, Name: "test-python (integration)", Status: "completed", Conclusion: "timed_out", App: "github-actions"},
+		{ID: 2, Name: "SonarCloud Code Analysis", Status: "completed", Conclusion: "failure", App: "sonarqubecloud"},
+	}
+	got, err := f.GetCheckStates(context.Background(), "org", "app", "sha1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := got["test-python (integration)"]; c.App != forge.GithubActionsApp || c.Conclusion != "timed_out" {
+		t.Fatalf("actions run = %+v", c)
+	}
+	if c := got["SonarCloud Code Analysis"]; c.App != "sonarqubecloud" || c.Conclusion != "failure" {
+		t.Fatalf("sonar run = %+v", c)
+	}
+}
+
+func TestForge_CancelRuns(t *testing.T) {
+	srv, f := newTestForge(t)
+	repo := srv.Repo("org", "app")
+	repo.Runs = []*ghfake.WorkflowRun{
+		{ID: 1, HeadBranch: "gitea-mq/batch/1", HeadSHA: "old", Status: "in_progress"},
+		{ID: 2, HeadBranch: "gitea-mq/batch/1", HeadSHA: "old", Status: "queued"},
+		{ID: 3, HeadBranch: "gitea-mq/batch/1", HeadSHA: "old", Status: "completed"},
+		{ID: 4, HeadBranch: "gitea-mq/batch/1", HeadSHA: "new", Status: "in_progress"},
+		{ID: 5, HeadBranch: "main", HeadSHA: "old", Status: "in_progress"},
+	}
+	rc, ok := f.(forge.RunCanceller)
+	if !ok {
+		t.Fatal("github forge cannot cancel runs")
+	}
+	n, err := rc.CancelRuns(context.Background(), "org", "app", "gitea-mq/batch/1", "old")
+	if err != nil || n != 2 {
+		t.Fatalf("CancelRuns = %d, %v", n, err)
+	}
+	if got := repo.CancelledRuns; !slices.Equal(got, []int64{1, 2}) {
+		t.Fatalf("cancelled %v, want the unfinished runs of the old build only", got)
+	}
+
+	repo.ActionsForbidden = true
+	_, err = rc.CancelRuns(context.Background(), "org", "app", "gitea-mq/batch/1", "old")
+	var perm *forge.MissingPermissionError
+	if !errors.As(err, &perm) || perm.Permission != "actions" {
+		t.Fatalf("err = %v, want a missing actions permission", err)
+	}
+}

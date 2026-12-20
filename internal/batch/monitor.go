@@ -2,7 +2,12 @@ package batch
 
 import (
 	"context"
+	"errors"
+	"log/slog"
+	"slices"
 
+	"github.com/Mic92/gitea-mq/internal/forge"
+	"github.com/Mic92/gitea-mq/internal/metrics"
 	"github.com/Mic92/gitea-mq/internal/monitor"
 	"github.com/Mic92/gitea-mq/internal/store/pg"
 )
@@ -12,7 +17,8 @@ import (
 // SHAs, and only then persist the check and evaluate. Persisting after the
 // guard is what stops a late event for a superseded build from polluting the
 // ledger that decides the current one.
-func (e *Engine) HandleCheck(ctx context.Context, entry *pg.QueueEntry, checkCtx string, state pg.CheckState, targetURL string) error {
+func (e *Engine) HandleCheck(ctx context.Context, entry *pg.QueueEntry, checkCtx string, c forge.Check) error {
+	state, targetURL := c.State, c.TargetURL
 	defer e.lock(entry.TargetBranch)()
 
 	b, err := e.Queue.GetBatch(ctx, entry.ActiveBatchID.Int64)
@@ -25,6 +31,13 @@ func (e *Engine) HandleCheck(ctx context.Context, entry *pg.QueueEntry, checkCtx
 
 	if err := e.Queue.SaveCheckStatus(ctx, entry.ID, checkCtx, state, targetURL); err != nil {
 		return err
+	}
+	if e.failsFast(checkCtx, c) {
+		slog.Warn("batch failing fast", "batch", b.ID, "sha", b.BranchSha.String, "check", checkCtx,
+			"conclusion", c.Conclusion, "url", targetURL, "prs", len(b.CurrentIds))
+		metrics.BatchFailedFast(e.Forge.Kind(), e.Owner, e.Repo, checkCtx)
+		e.cancelRuns(ctx, b)
+		return e.HandleFail(ctx, b, checkCtx, targetURL)
 	}
 	required, err := monitor.ResolveRequiredChecks(ctx, e.Forge, e.Owner, e.Repo, b.TargetBranch, e.FallbackChecks)
 	if err != nil {
@@ -46,6 +59,41 @@ func (e *Engine) HandleCheck(ctx context.Context, entry *pg.QueueEntry, checkCtx
 		}
 	}
 	return nil
+}
+
+// failsFast reports whether a check result decides the batch as failed
+// before the required checks report: a GitHub Actions check run that failed,
+// timed out or could not start, unless its name is ignored. A cancelled run
+// is not a failure (gitea-mq's own cancels and superseded runs produce it).
+func (e *Engine) failsFast(name string, c forge.Check) bool {
+	if !e.FailFast || c.App != forge.GithubActionsApp || slices.Contains(e.FailFastIgnore, name) {
+		return false
+	}
+	switch c.Conclusion {
+	case "failure", "timed_out", "startup_failure":
+		return true
+	}
+	return false
+}
+
+// cancelRuns stops the failed build's CI runs that are still going, so they
+// free their runners. Best effort: the batch fails either way.
+func (e *Engine) cancelRuns(ctx context.Context, b *pg.Batch) {
+	rc, ok := e.Forge.(forge.RunCanceller)
+	if !ok {
+		return
+	}
+	n, err := rc.CancelRuns(ctx, e.Owner, e.Repo, b.BranchName.String, b.BranchSha.String)
+	var perm *forge.MissingPermissionError
+	switch {
+	case errors.As(err, &perm):
+		slog.Warn("batch CI runs not cancelled: token lacks a permission", "batch", b.ID,
+			"permission", perm.Permission, "message", perm.Message)
+	case err != nil:
+		slog.Warn("batch CI runs not cancelled", "batch", b.ID, "error", err)
+	default:
+		slog.Info("batch CI runs cancelled", "batch", b.ID, "sha", b.BranchSha.String, "runs", n)
+	}
 }
 
 var _ monitor.BatchHandler = (*Engine)(nil)

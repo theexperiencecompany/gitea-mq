@@ -28,6 +28,7 @@ var (
 	_ forge.MergeResulter      = (*githubForge)(nil)
 	_ forge.LinearBuilder      = (*githubForge)(nil)
 	_ forge.SquashLander       = (*githubForge)(nil)
+	_ forge.RunCanceller       = (*githubForge)(nil)
 )
 
 type githubForge struct {
@@ -251,6 +252,8 @@ func (f *githubForge) GetCheckStates(ctx context.Context, owner, name, sha strin
 			State:       CheckRunToState(cr.GetStatus(), cr.GetConclusion()),
 			Description: cr.GetOutput().GetSummary(),
 			TargetURL:   cr.GetDetailsURL(),
+			App:         cr.GetApp().GetSlug(),
+			Conclusion:  cr.GetConclusion(),
 		}
 	}
 
@@ -349,6 +352,47 @@ func mergeHead(ctx context.Context, c *gh.Client, owner, name, branch, headSHA s
 		return "", false, fmt.Errorf("merge %s into %s: %w", headSHA, branch, err)
 	}
 	return commit.GetSHA(), false, nil
+}
+
+// CancelRuns cancels the unfinished GitHub Actions runs of sha on branch. The
+// App needs Actions: Read and write; without it GitHub answers 403.
+func (f *githubForge) CancelRuns(ctx context.Context, owner, name, branch, sha string) (int, error) {
+	c, err := f.app.ClientForRepo(owner, name)
+	if err != nil {
+		return 0, err
+	}
+	forbidden := func(resp *gh.Response, err error) error {
+		var ghErr *gh.ErrorResponse
+		if resp != nil && resp.StatusCode == http.StatusForbidden && errors.As(err, &ghErr) {
+			return &forge.MissingPermissionError{Permission: "actions", Message: ghErr.Message}
+		}
+		return err
+	}
+	opts := &gh.ListWorkflowRunsOptions{Branch: branch, HeadSHA: sha, ListOptions: gh.ListOptions{PerPage: 100}}
+	var ids []int64
+	for {
+		runs, resp, err := c.Actions.ListRepositoryWorkflowRuns(ctx, owner, name, opts)
+		if err != nil {
+			return 0, fmt.Errorf("list runs of %s: %w", branch, forbidden(resp, err))
+		}
+		for _, run := range runs.WorkflowRuns {
+			if run.GetStatus() != "completed" {
+				ids = append(ids, run.GetID())
+			}
+		}
+		if resp.NextPage == 0 {
+			break
+		}
+		opts.Page = resp.NextPage
+	}
+	for i, id := range ids {
+		resp, err := c.Actions.CancelWorkflowRunByID(ctx, owner, name, id)
+		var accepted *gh.AcceptedError
+		if err != nil && !errors.As(err, &accepted) {
+			return i, fmt.Errorf("cancel run %d: %w", id, forbidden(resp, err))
+		}
+	}
+	return len(ids), nil
 }
 
 // missingPermission names the App permission a GitHub refusal says is

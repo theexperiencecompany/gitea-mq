@@ -68,6 +68,8 @@ func run() error {
 		"batch_join_window", cfg.BatchJoinWindow,
 		"batch_linear", cfg.BatchLinear,
 		"batch_land", cfg.BatchLand,
+		"fail_fast", cfg.FailFast,
+		"fail_fast_ignore", cfg.FailFastIgnore,
 	)
 
 	// Graceful shutdown context.
@@ -140,6 +142,8 @@ func run() error {
 		BatchJoinWindow:     cfg.BatchJoinWindow,
 		BatchLinear:         cfg.BatchLinear,
 		BatchSquashEach:     cfg.BatchLand == config.LandSquashEach,
+		FailFast:            cfg.FailFast,
+		FailFastIgnore:      cfg.FailFastIgnore,
 		BisectMaxSteps:      cfg.BisectMaxSteps,
 	})
 

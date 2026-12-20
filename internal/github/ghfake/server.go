@@ -57,6 +57,14 @@ type CheckRun struct {
 	Conclusion string
 	DetailsURL string
 	Output     struct{ Title, Summary string }
+	App        string // app slug, e.g. "github-actions"
+}
+
+type WorkflowRun struct {
+	ID         int64
+	HeadBranch string
+	HeadSHA    string
+	Status     string // queued, in_progress, completed
 }
 
 type Ruleset struct {
@@ -101,6 +109,13 @@ type Repo struct {
 	// MergeRefusal[head] makes POST /merges return 409 with that message,
 	// which is not GitHub's "Merge conflict".
 	MergeRefusal map[string]string
+	// Runs feeds GET /actions/runs; POST .../cancel records CancelledRuns.
+	// ActionsForbidden answers both with GitHub's 403 for a missing
+	// actions permission.
+	Runs             []*WorkflowRun
+	CancelledRuns    []int64
+	ActionsForbidden bool
+
 	// SquashMerges records PUT /pulls/{n}/merge requests; SquashRefusal[n]
 	// answers one with an error instead. Trees maps commits to their tree
 	// for GET /git/commits/{sha} (default "tree-of-<sha>").
@@ -336,6 +351,8 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET "+apiV3+"/repos/{o}/{r}/stacks", s.hListStacks)
 	mux.HandleFunc("PUT "+apiV3+"/repos/{o}/{r}/pulls/{n}/merge-async", s.hMergeAsync)
 	mux.HandleFunc("PUT "+apiV3+"/repos/{o}/{r}/pulls/{n}/merge", s.hMergePR)
+	mux.HandleFunc("GET "+apiV3+"/repos/{o}/{r}/actions/runs", s.hListRuns)
+	mux.HandleFunc("POST "+apiV3+"/repos/{o}/{r}/actions/runs/{id}/cancel", s.hCancelRun)
 	mux.HandleFunc("GET "+apiV3+"/repos/{o}/{r}/git/commits/{sha}", s.hGetCommit)
 	mux.HandleFunc("GET "+apiV3+"/repos/{o}/{r}/pulls/{n}/merge-async/{uuid}", s.hMergeAsyncResult)
 	mux.HandleFunc("DELETE "+apiV3+"/repos/{o}/{r}/issues/{n}/labels/{l}", s.hRemoveLabel)
@@ -591,6 +608,9 @@ func checkRunJSON(c *CheckRun) map[string]any {
 	}
 	if c.Conclusion != "" {
 		out["conclusion"] = c.Conclusion
+	}
+	if c.App != "" {
+		out["app"] = map[string]any{"slug": c.App}
 	}
 	return out
 }
@@ -947,6 +967,49 @@ func (s *Server) hMergePR(w http.ResponseWriter, r *http.Request) {
 	rp.Refs[p.BaseRef] = sha
 	p.Merged, p.State = true, "closed"
 	writeJSON(w, 200, map[string]any{"sha": sha, "merged": true, "message": "Pull Request successfully merged"})
+}
+
+const actionsForbidden = "Resource not accessible by integration"
+
+func (s *Server) hListRuns(w http.ResponseWriter, r *http.Request) {
+	rp, ok := s.repoOr404(w, r)
+	if !ok {
+		return
+	}
+	q := r.URL.Query()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if rp.ActionsForbidden {
+		writeJSON(w, 403, map[string]any{"message": actionsForbidden})
+		return
+	}
+	runs := []any{}
+	for _, run := range rp.Runs {
+		if b := q.Get("branch"); b != "" && run.HeadBranch != b {
+			continue
+		}
+		if sha := q.Get("head_sha"); sha != "" && run.HeadSHA != sha {
+			continue
+		}
+		runs = append(runs, map[string]any{"id": run.ID, "head_branch": run.HeadBranch, "head_sha": run.HeadSHA, "status": run.Status})
+	}
+	writeJSON(w, 200, map[string]any{"total_count": len(runs), "workflow_runs": runs})
+}
+
+func (s *Server) hCancelRun(w http.ResponseWriter, r *http.Request) {
+	rp, ok := s.repoOr404(w, r)
+	if !ok {
+		return
+	}
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if rp.ActionsForbidden {
+		writeJSON(w, 403, map[string]any{"message": actionsForbidden})
+		return
+	}
+	rp.CancelledRuns = append(rp.CancelledRuns, id)
+	writeJSON(w, 202, map[string]any{})
 }
 
 func (s *Server) hGetCommit(w http.ResponseWriter, r *http.Request) {

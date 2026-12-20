@@ -38,6 +38,7 @@ type MockForge struct {
 	BuildLinearFn       func(ctx context.Context, owner, repo, base string, picks []Pick, branch string) (string, []MergeStep, error)
 	SquashMergeFn       func(ctx context.Context, owner, repo string, number int64, headSHA string) (string, error)
 	CommitTreeFn        func(ctx context.Context, owner, repo, sha string) (string, error)
+	CancelRunsFn        func(ctx context.Context, owner, repo, branch, sha string) (int, error)
 	IsUpToDateFn        func(ctx context.Context, owner, name, base, headSHA string) (bool, error)
 	CancelAutoMergeFn   func(ctx context.Context, owner, name string, number int64) error
 	RemoveLabelFn       func(ctx context.Context, owner, name string, number int64, label string) error
@@ -63,6 +64,7 @@ var (
 	_ MergeResulter      = (*MockForge)(nil)
 	_ LinearBuilder      = (*MockForge)(nil)
 	_ SquashLander       = (*MockForge)(nil)
+	_ RunCanceller       = (*MockForge)(nil)
 )
 
 func (m *MockForge) RemoveLabel(ctx context.Context, owner, name string, number int64, label string) error {
@@ -266,6 +268,14 @@ func (m *MockForge) CommitTree(ctx context.Context, owner, repo, sha string) (st
 		return m.CommitTreeFn(ctx, owner, repo, sha)
 	}
 	return "", nil
+}
+
+func (m *MockForge) CancelRuns(ctx context.Context, owner, repo, branch, sha string) (int, error) {
+	m.record("CancelRuns", owner, repo, branch, sha)
+	if m.CancelRunsFn != nil {
+		return m.CancelRunsFn(ctx, owner, repo, branch, sha)
+	}
+	return 0, nil
 }
 
 func (m *MockForge) IsUpToDate(ctx context.Context, owner, name, base, headSHA string) (bool, error) {

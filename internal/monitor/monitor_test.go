@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Mic92/gitea-mq/internal/forge"
 	"github.com/Mic92/gitea-mq/internal/gitea"
 	"github.com/Mic92/gitea-mq/internal/monitor"
 	"github.com/Mic92/gitea-mq/internal/queue"
@@ -48,7 +49,7 @@ func TestProcessCheckStatus_AllPass_TriggersSuccess(t *testing.T) {
 	withBranchProtection(mock, "gitea-mq", "ci/build")
 	entry := testutil.EnqueueTesting(t, svc, repoID, 42, "sha42", "mergesha")
 
-	if err := monitor.ProcessCheckStatus(ctx, deps, entry, "ci/build", pg.CheckStateSuccess, ""); err != nil {
+	if err := monitor.ProcessCheckStatus(ctx, deps, entry, "ci/build", forge.Check{State: pg.CheckStateSuccess, TargetURL: ""}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -79,7 +80,7 @@ func TestProcessCheckStatus_Failure_CancelsAndAdvances(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := monitor.ProcessCheckStatus(ctx, deps, entry, "ci/build", pg.CheckStateFailure, "https://ci.example.com/build/42"); err != nil {
+	if err := monitor.ProcessCheckStatus(ctx, deps, entry, "ci/build", forge.Check{State: pg.CheckStateFailure, TargetURL: "https://ci.example.com/build/42"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -115,7 +116,7 @@ func TestProcessCheckStatus_Partial_StaysWaiting(t *testing.T) {
 	entry := testutil.EnqueueTesting(t, svc, repoID, 42, "sha42", "mergesha")
 
 	// Only ci/build reported — ci/lint still pending.
-	if err := monitor.ProcessCheckStatus(ctx, deps, entry, "ci/build", pg.CheckStateSuccess, ""); err != nil {
+	if err := monitor.ProcessCheckStatus(ctx, deps, entry, "ci/build", forge.Check{State: pg.CheckStateSuccess, TargetURL: ""}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -151,7 +152,7 @@ func TestProcessCheckStatus_Success_SkipsPendingMirroredStatuses(t *testing.T) {
 		}, nil
 	}
 
-	if err := monitor.ProcessCheckStatus(ctx, deps, entry, "ci/build", pg.CheckStateSuccess, ""); err != nil {
+	if err := monitor.ProcessCheckStatus(ctx, deps, entry, "ci/build", forge.Check{State: pg.CheckStateSuccess, TargetURL: ""}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -180,7 +181,7 @@ func TestProcessCheckStatus_RetrySuccess(t *testing.T) {
 	entry := testutil.EnqueueTesting(t, svc, repoID, 42, "sha42", "mergesha")
 
 	// First: failure.
-	if err := monitor.ProcessCheckStatus(ctx, deps, entry, "ci/build", pg.CheckStateFailure, ""); err != nil {
+	if err := monitor.ProcessCheckStatus(ctx, deps, entry, "ci/build", forge.Check{State: pg.CheckStateFailure, TargetURL: ""}); err != nil {
 		t.Fatal(err)
 	}
 	// This triggers failure handling — reset for the retry test.
@@ -191,7 +192,7 @@ func TestProcessCheckStatus_RetrySuccess(t *testing.T) {
 
 	// Record failure, then overwrite with success (simulating retry).
 	_ = svc.SaveCheckStatus(ctx, entry.ID, "ci/build", pg.CheckStateFailure, "")
-	if err := monitor.ProcessCheckStatus(ctx, deps, entry, "ci/build", pg.CheckStateSuccess, ""); err != nil {
+	if err := monitor.ProcessCheckStatus(ctx, deps, entry, "ci/build", forge.Check{State: pg.CheckStateSuccess, TargetURL: ""}); err != nil {
 		t.Fatal(err)
 	}
 

@@ -333,7 +333,7 @@ func TestBuild_UpToDateSingletonLandsHead(t *testing.T) {
 	}
 
 	rep, _ := svc.GetEntry(ctx, e.RepoID, 10)
-	if err := e.HandleCheck(ctx, rep, "ci", pg.CheckStateSuccess, ""); err != nil {
+	if err := e.HandleCheck(ctx, rep, "ci", forge.Check{State: pg.CheckStateSuccess, TargetURL: ""}); err != nil {
 		t.Fatal(err)
 	}
 	if f.target != "sha10" {
@@ -356,7 +356,7 @@ func TestHandleCheck_EvaluatesAndDispatches(t *testing.T) {
 	}
 	rep, _ := svc.GetEntry(ctx, e.RepoID, 10)
 
-	if err := e.HandleCheck(ctx, rep, "ci", pg.CheckStateSuccess, ""); err != nil {
+	if err := e.HandleCheck(ctx, rep, "ci", forge.Check{State: pg.CheckStateSuccess, TargetURL: ""}); err != nil {
 		t.Fatal(err)
 	}
 	if b, _ := svc.GetLiveBatch(ctx, e.RepoID, "main"); b != nil {
@@ -544,7 +544,7 @@ func TestHandleCheck_DropsStaleSHA(t *testing.T) {
 		t.Fatalf("rebuild produced same sha %q", b.BranchSha.String)
 	}
 
-	if err := e.HandleCheck(ctx, stale, "ci", pg.CheckStateFailure, ""); err != nil {
+	if err := e.HandleCheck(ctx, stale, "ci", forge.Check{State: pg.CheckStateFailure, TargetURL: ""}); err != nil {
 		t.Fatal(err)
 	}
 	got := mustLive(t, svc, ctx, e.RepoID)

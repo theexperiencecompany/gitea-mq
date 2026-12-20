@@ -39,7 +39,7 @@ type Deps struct {
 // itself, after its stale-SHA guard, so a late event cannot pollute the
 // ledger of a newer build.
 type BatchHandler interface {
-	HandleCheck(ctx context.Context, entry *pg.QueueEntry, checkCtx string, state pg.CheckState, targetURL string) error
+	HandleCheck(ctx context.Context, entry *pg.QueueEntry, checkCtx string, c forge.Check) error
 }
 
 type CheckResult int
@@ -225,16 +225,17 @@ func ApplyCheck(ctx context.Context, deps *Deps, entry *pg.QueueEntry, checkCtx 
 	if err := deps.Forge.MirrorCheck(ctx, deps.Owner, deps.Repo, entry.PrHeadSha, mirrorCtx, c); err != nil {
 		slog.Warn("failed to mirror status to PR head", "pr", entry.PrNumber, "context", mirrorCtx, "err", err)
 	}
-	return ProcessCheckStatus(ctx, deps, entry, checkCtx, c.State, c.TargetURL)
+	return ProcessCheckStatus(ctx, deps, entry, checkCtx, c)
 }
 
 // ProcessCheckStatus is the main entry point called when a webhook delivers
 // a commit status event for a merge branch. It records the status, evaluates
 // checks, and triggers success/failure handling as appropriate.
-func ProcessCheckStatus(ctx context.Context, deps *Deps, entry *pg.QueueEntry, checkContext string, checkState pg.CheckState, targetURL string) error {
+func ProcessCheckStatus(ctx context.Context, deps *Deps, entry *pg.QueueEntry, checkContext string, c forge.Check) error {
 	if deps.Batch != nil && entry.ActiveBatchID.Valid {
-		return deps.Batch.HandleCheck(ctx, entry, checkContext, checkState, targetURL)
+		return deps.Batch.HandleCheck(ctx, entry, checkContext, c)
 	}
+	checkState, targetURL := c.State, c.TargetURL
 
 	if err := deps.Queue.SaveCheckStatus(ctx, entry.ID, checkContext, checkState, targetURL); err != nil {
 		return fmt.Errorf("save check status for PR #%d: %w", entry.PrNumber, err)

@@ -44,6 +44,8 @@ type Config struct {
 	BatchJoinWindow     time.Duration
 	BatchLinear         bool
 	BatchLand           string // LandFastForward or LandSquashEach
+	FailFast            bool
+	FailFastIgnore      []string
 	BisectMaxSteps      int
 	RefreshInterval     time.Duration
 	DiscoveryInterval   time.Duration
@@ -159,13 +161,7 @@ func Load() (*Config, error) {
 		}
 	}
 
-	if checks := os.Getenv("GITEA_MQ_REQUIRED_CHECKS"); checks != "" {
-		for _, c := range strings.Split(checks, ",") {
-			if c = strings.TrimSpace(c); c != "" {
-				cfg.RequiredChecks = append(cfg.RequiredChecks, c)
-			}
-		}
-	}
+	cfg.RequiredChecks = parseNames("GITEA_MQ_REQUIRED_CHECKS")
 
 	cfg.MergeLabel = envOrDefault("GITEA_MQ_MERGE_LABEL", "merge-queue")
 	if cfg.MergeLabel == "none" {
@@ -212,6 +208,11 @@ func Load() (*Config, error) {
 	default:
 		return nil, fmt.Errorf("GITEA_MQ_BATCH_LAND: unknown mode %q (want %q or %q)", cfg.BatchLand, LandFastForward, LandSquashEach)
 	}
+	cfg.FailFast, err = parseBool("GITEA_MQ_FAIL_FAST", false)
+	if err != nil {
+		return nil, err
+	}
+	cfg.FailFastIgnore = parseNames("GITEA_MQ_FAIL_FAST_IGNORE")
 	cfg.BisectMaxSteps, err = parseInt("GITEA_MQ_BISECT_MAX_STEPS", 0, 0)
 	if err != nil {
 		return nil, err
@@ -338,6 +339,17 @@ func readSecretString(key string) (string, error) {
 		return "", err
 	}
 	return strings.TrimRight(string(b), "\r\n"), nil
+}
+
+// parseNames reads a comma-separated list of names, trimmed, empties dropped.
+func parseNames(key string) []string {
+	var out []string
+	for _, n := range strings.Split(os.Getenv(key), ",") {
+		if n = strings.TrimSpace(n); n != "" {
+			out = append(out, n)
+		}
+	}
+	return out
 }
 
 func envOrDefault(key, defaultVal string) string {

@@ -76,6 +76,11 @@ type Engine struct {
 	// of fast-forwarding the target, so every PR shows as merged. The batch is
 	// tested on a linear build. Stacks keep their own landing.
 	SquashEach bool
+	// FailFast fails a testing batch on the first GitHub Actions check run that
+	// fails, times out or cannot start, instead of waiting for the required
+	// checks; check runs named in FailFastIgnore never trip it.
+	FailFast       bool
+	FailFastIgnore []string
 
 	// MergedPoll controls ensureMergedOrClose. Defaults: 200ms × 50 = 10s.
 	MergedPollInterval time.Duration

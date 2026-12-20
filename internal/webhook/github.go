@@ -69,6 +69,8 @@ func GithubHandler(secret []byte, repos RepoLookup, queueSvc *queue.Service, tri
 				State:       github.CheckRunToState(cr.GetStatus(), cr.GetConclusion()),
 				Description: cr.GetOutput().GetSummary(),
 				TargetURL:   cr.GetDetailsURL(),
+				App:         cr.GetApp().GetSlug(),
+				Conclusion:  cr.GetConclusion(),
 			}
 			routeCheck(r.Context(), rm, queueSvc, cr.GetHeadSHA(), cr.GetName(), check)
 			maybeTriggerPoll(rm, check.State)

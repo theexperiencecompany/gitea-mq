@@ -81,6 +81,25 @@ type SquashLander interface {
 	CommitTree(ctx context.Context, owner, repo, sha string) (string, error)
 }
 
+// MissingPermissionError is a forge refusal because the token lacks a
+// permission (e.g. GitHub's actions permission to cancel workflow runs).
+type MissingPermissionError struct {
+	Permission string
+	Message    string
+}
+
+func (e *MissingPermissionError) Error() string {
+	return fmt.Sprintf("forge: token lacks the %s permission: %s", e.Permission, e.Message)
+}
+
+// RunCanceller is optionally implemented by forges whose CI runs can be
+// cancelled (GitHub Actions). CancelRuns cancels the unfinished runs of sha on
+// branch and returns how many it cancelled; *MissingPermissionError when the
+// token may not.
+type RunCanceller interface {
+	CancelRuns(ctx context.Context, owner, repo, branch, sha string) (int, error)
+}
+
 func (e *PushDeniedError) Error() string {
 	return fmt.Sprintf("forge: push to %s denied: %s", e.Branch, e.Message)
 }
@@ -310,7 +329,15 @@ type Check struct {
 	State       CheckState
 	Description string
 	TargetURL   string
+	// App is the slug of the app that created a check run (GitHub), e.g.
+	// GithubActionsApp; empty for a commit status. Conclusion is the check
+	// run's raw conclusion ("failure", "timed_out", "cancelled", ...).
+	App        string
+	Conclusion string
 }
+
+// GithubActionsApp is the app slug of GitHub Actions check runs.
+const GithubActionsApp = "github-actions"
 
 // SetupConfig holds inputs to EnsureRepoSetup.
 type SetupConfig struct {

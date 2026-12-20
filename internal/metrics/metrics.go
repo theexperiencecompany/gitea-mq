@@ -81,6 +81,12 @@ var (
 		Help:      "Batch branches built for CI, including bisection rebuilds.",
 	}, repoLabels)
 
+	batchFailFast = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "batch_fail_fast_total",
+		Help:      "Batches failed early (GITEA_MQ_FAIL_FAST) by the first failed GitHub Actions check run, by its name.",
+	}, append(repoLabels, "check"))
+
 	landTreeMismatches = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: namespace,
 		Name:      "land_tree_mismatches_total",
@@ -107,6 +113,11 @@ func Dequeued(kind forge.Kind, owner, repo string, entry *pg.QueueEntry, reason 
 		mergedDuration.WithLabelValues(string(kind), owner, repo).
 			Observe(time.Since(entry.EnqueuedAt.Time).Seconds())
 	}
+}
+
+// BatchFailedFast records a batch failed early by the check run named check.
+func BatchFailedFast(kind forge.Kind, owner, repo, check string) {
+	batchFailFast.WithLabelValues(string(kind), owner, repo, check).Inc()
 }
 
 // LandTreeMismatch records a landing that left the target on an untested tree.
@@ -142,7 +153,7 @@ func Handler(stats StatsSource, repos RepoLister) http.Handler {
 	reg.MustRegister(
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
-		enqueued, dequeued, mergedDuration, batchBuilds, batchBuildErrors, landTreeMismatches,
+		enqueued, dequeued, mergedDuration, batchBuilds, batchBuildErrors, landTreeMismatches, batchFailFast,
 		&stateCollector{stats: stats, repos: repos, seen: map[branchRef]struct{}{}},
 	)
 	return promhttp.HandlerFor(reg, promhttp.HandlerOpts{})
