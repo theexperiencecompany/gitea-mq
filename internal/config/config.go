@@ -44,6 +44,7 @@ type Config struct {
 	BatchJoinWindow     time.Duration
 	BatchLinear         bool
 	BatchLand           string // LandFastForward or LandSquashEach
+	BatchParallel       int
 	FailFast            bool
 	FailFastIgnore      []string
 	EjectHint           string
@@ -208,6 +209,13 @@ func Load() (*Config, error) {
 		}
 	default:
 		return nil, fmt.Errorf("GITEA_MQ_BATCH_LAND: unknown mode %q (want %q or %q)", cfg.BatchLand, LandFastForward, LandSquashEach)
+	}
+	cfg.BatchParallel, err = parseInt("GITEA_MQ_BATCH_PARALLEL", 1, 1)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.BatchParallel > 1 && cfg.BatchMax == 1 {
+		return nil, errors.New("GITEA_MQ_BATCH_PARALLEL needs batching: set GITEA_MQ_BATCH_MAX to 0 or above 1")
 	}
 	cfg.FailFast, err = parseBool("GITEA_MQ_FAIL_FAST", false)
 	if err != nil {

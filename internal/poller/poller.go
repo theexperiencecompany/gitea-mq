@@ -829,6 +829,12 @@ func startQueuedHeads(ctx context.Context, deps *Deps, result *PollResult) {
 				if err := deps.Batch.JoinLate(ctx, entry.TargetBranch); err != nil {
 					result.Errors = append(result.Errors, fmt.Errorf("join batch for %s: %w", entry.TargetBranch, err))
 				}
+				// With parallel batches the next one forms while this one tests.
+				if deps.Batch.Parallel > 1 {
+					if _, err := deps.Batch.FormAndBuild(ctx, entry.TargetBranch); err != nil {
+						result.Errors = append(result.Errors, fmt.Errorf("form batch for %s: %w", entry.TargetBranch, err))
+					}
+				}
 			}
 			continue
 		}

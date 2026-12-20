@@ -161,6 +161,8 @@ type Batch struct {
 	Flaky            bool               `json:"flaky"`
 	CreatedAt        pgtype.Timestamptz `json:"created_at"`
 	TestingStartedAt pgtype.Timestamptz `json:"testing_started_at"`
+	BaseBatchID      pgtype.Int8        `json:"base_batch_id"`
+	BaseSha          pgtype.Text        `json:"base_sha"`
 }
 
 type CheckStatus struct {

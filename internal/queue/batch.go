@@ -17,6 +17,12 @@ var ErrBatchNotLive = errors.New("batch is no longer live")
 // active_batch_id set. Returns nil when there is nothing queued.
 // max <= 0 means "everything currently queued".
 func (s *Service) FormBatch(ctx context.Context, repoID int64, targetBranch string, max int) (*pg.Batch, error) {
+	return s.FormBatchOn(ctx, repoID, targetBranch, max, 0)
+}
+
+// FormBatchOn is FormBatch for a batch built on top of the live batch
+// baseBatchID instead of the target branch; 0 means the target branch.
+func (s *Service) FormBatchOn(ctx context.Context, repoID int64, targetBranch string, max int, baseBatchID int64) (*pg.Batch, error) {
 	var batch pg.Batch
 	if max <= 0 {
 		// Postgres LIMIT NULL is awkward through sqlc; a generous cap is
@@ -43,6 +49,7 @@ func (s *Service) FormBatch(ctx context.Context, repoID int64, targetBranch stri
 			RepoID:       repoID,
 			TargetBranch: targetBranch,
 			MemberIds:    ids,
+			BaseBatchID:  pgtype.Int8{Int64: baseBatchID, Valid: baseBatchID != 0},
 		})
 		if err != nil {
 			return fmt.Errorf("create batch: %w", err)
@@ -127,7 +134,13 @@ func (s *Service) GetBatch(ctx context.Context, id int64) (*pg.Batch, error) {
 	return &b, nil
 }
 
-// ListLiveBatches returns all live batches for a repo (across target branches).
+// ListLiveBatchesForBranch returns the live batches of a queue, oldest first.
+func (s *Service) ListLiveBatchesForBranch(ctx context.Context, repoID int64, targetBranch string) ([]pg.Batch, error) {
+	return s.queries().ListLiveBatchesForBranch(ctx, pg.ListLiveBatchesForBranchParams{RepoID: repoID, TargetBranch: targetBranch})
+}
+
+// ListLiveBatches returns all live batches for a repo (across target branches),
+// oldest first.
 func (s *Service) ListLiveBatches(ctx context.Context, repoID int64) ([]pg.Batch, error) {
 	return s.queries().ListLiveBatchesByRepo(ctx, repoID)
 }
@@ -173,6 +186,8 @@ func saveBatch(ctx context.Context, q *pg.Queries, b *pg.Batch) error {
 		FfRetries:        b.FfRetries,
 		Flaky:            b.Flaky,
 		TestingStartedAt: b.TestingStartedAt,
+		BaseBatchID:      b.BaseBatchID,
+		BaseSha:          b.BaseSha,
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrBatchNotLive

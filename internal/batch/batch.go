@@ -83,6 +83,11 @@ type Engine struct {
 	// checks; check runs named in FailFastIgnore never trip it.
 	FailFast       bool
 	FailFastIgnore []string
+	// Parallel is how many batches of a branch may test at once. Each batch
+	// after the first is built on the tested tip of the one before it and
+	// lands only after that one landed exactly as tested. 1 (or 0) is one
+	// batch at a time.
+	Parallel int
 	// EjectHint is a line appended to every failed-check ejection comment,
 	// with {pr} replaced by the PR number (e.g. how to reproduce locally).
 	EjectHint string
@@ -217,23 +222,39 @@ func (p pendingStack) drop(id int64) pendingStack {
 // batch already exists). Safe to call on every poll tick.
 func (e *Engine) FormAndBuild(ctx context.Context, targetBranch string) (*pg.Batch, error) {
 	defer e.lock(targetBranch)()
-	live, err := e.Queue.GetLiveBatch(ctx, e.RepoID, targetBranch)
+	// A batch whose predecessor finished without promoting it (a crash or an
+	// error in between) is promoted first.
+	if err := e.promoteFollowers(ctx, targetBranch); err != nil {
+		return nil, err
+	}
+	lives, err := e.Queue.ListLiveBatchesForBranch(ctx, e.RepoID, targetBranch)
 	if err != nil {
 		return nil, err
 	}
-	if live != nil {
+	for i := range lives {
 		// A forming batch means a previous Build errored mid-run; retry it
 		// so a transient forge failure does not stall the queue until restart.
-		if live.State == pg.BatchStateForming {
-			return live, e.Build(ctx, live)
+		if lives[i].State == pg.BatchStateForming {
+			return &lives[i], e.Build(ctx, &lives[i])
 		}
-		return nil, nil
 	}
-	b, err := e.Queue.FormBatch(ctx, e.RepoID, targetBranch, e.BatchMax)
+	var on int64
+	if len(lives) > 0 {
+		last := &lives[len(lives)-1]
+		if len(lives) >= max(e.Parallel, 1) {
+			return nil, nil
+		}
+		ok, err := e.canFollow(ctx, last)
+		if err != nil || !ok {
+			return nil, err
+		}
+		on = last.ID
+	}
+	b, err := e.Queue.FormBatchOn(ctx, e.RepoID, targetBranch, e.BatchMax, on)
 	if err != nil || b == nil {
 		return nil, err
 	}
-	slog.Info("batch formed", "batch", b.ID, "branch", targetBranch, "members", len(b.MemberIds))
+	slog.Info("batch formed", "batch", b.ID, "branch", targetBranch, "members", len(b.MemberIds), "on_batch", on)
 	return b, e.Build(ctx, b)
 }
 
@@ -246,9 +267,15 @@ func (e *Engine) JoinLate(ctx context.Context, targetBranch string) error {
 		return nil
 	}
 	defer e.lock(targetBranch)()
-	b, err := e.Queue.GetLiveBatch(ctx, e.RepoID, targetBranch)
-	if err != nil || b == nil || !e.joinable(b) {
+	// Only the newest batch may grow: one with a batch on top would leave that
+	// batch tested on a stale base.
+	lives, err := e.Queue.ListLiveBatchesForBranch(ctx, e.RepoID, targetBranch)
+	if err != nil || len(lives) == 0 {
 		return err
+	}
+	b := &lives[len(lives)-1]
+	if !e.joinable(b) {
+		return nil
 	}
 	room := math.MaxInt32
 	if e.BatchMax > 0 {
@@ -329,6 +356,14 @@ func (e *Engine) Build(ctx context.Context, b *pg.Batch) error {
 		b.BranchName = pgtype.Text{String: BranchName(b.ID), Valid: true}
 	}
 	branch := b.BranchName.String
+	base, baseSHA, ready, err := e.buildBase(ctx, b)
+	if err != nil {
+		return fmt.Errorf("resolve build base: %w", err)
+	}
+	if !ready {
+		// The batch under this one is being rebuilt; its build rebuilds this one.
+		return nil
+	}
 	_ = e.Forge.DeleteBranch(ctx, e.Owner, e.Repo, branch)
 
 	entries, err := e.Queue.GetEntriesByIDs(ctx, b.CurrentIds)
@@ -361,15 +396,15 @@ func (e *Engine) Build(ctx context.Context, b *pg.Batch) error {
 		steps []forge.MergeStep
 	)
 	if (e.Linear || e.SquashEach) && !isStack {
-		tip, steps, err = e.buildLinear(ctx, b.TargetBranch, entries, branch)
+		tip, steps, err = e.buildLinear(ctx, base, entries, branch)
 	} else {
 		heads := make([]string, len(entries))
 		for i := range entries {
 			heads[i] = entries[i].PrHeadSha
 		}
-		tip, steps = e.headIfUpToDate(ctx, b.TargetBranch, heads)
+		tip, steps = e.headIfUpToDate(ctx, base, heads)
 		if tip == "" {
-			tip, steps, err = e.stack(ctx, b.TargetBranch, heads, branch)
+			tip, steps, err = e.stack(ctx, base, heads, branch)
 		}
 	}
 	if denied := (*forge.PushDeniedError)(nil); errors.As(err, &denied) {
@@ -414,6 +449,7 @@ func (e *Engine) Build(ctx context.Context, b *pg.Batch) error {
 	}
 
 	b.BranchSha = pgtype.Text{String: tip, Valid: true}
+	b.BaseSha = pgtype.Text{String: baseSHA, Valid: baseSHA != ""}
 	b.State = pg.BatchStateTesting
 	b.TestingStartedAt = pgtype.Timestamptz{Time: time.Now(), Valid: true}
 	first := b.Builds == 0
@@ -437,9 +473,9 @@ func (e *Engine) Build(ctx context.Context, b *pg.Batch) error {
 	logutil.WarnIfErr(e.Queue.ClearCheckStatuses(ctx, b.CurrentIds), "clear check statuses failed", "batch", b.ID)
 
 	metrics.BatchBuilt(e.Forge.Kind(), e.Owner, e.Repo)
-	slog.Info("batch built", "batch", b.ID, "build", b.Builds, "sha", tip,
+	slog.Info("batch built", "batch", b.ID, "build", b.Builds, "sha", tip, "base", base,
 		"current", len(surv), "pending", len(loadPending(b.Pending)))
-	return nil
+	return e.rebuildFollowers(ctx, b)
 }
 
 // isStackTop reports whether ent tops a stack with at least two unmerged
@@ -571,6 +607,9 @@ func (e *Engine) HandlePass(ctx context.Context, b *pg.Batch) error {
 	if b.State != pg.BatchStateTesting {
 		return nil
 	}
+	if wait, err := e.awaitsPredecessor(ctx, b); err != nil || wait {
+		return err
+	}
 	entries, err := e.Queue.GetEntriesByIDs(ctx, b.CurrentIds)
 	if err != nil {
 		return err
@@ -684,6 +723,12 @@ func (e *Engine) landSquashEach(ctx context.Context, b *pg.Batch, entries []pg.Q
 	up, err := e.Forge.IsUpToDate(ctx, e.Owner, e.Repo, b.TargetBranch, tested)
 	if err != nil {
 		return fmt.Errorf("check target tip of %s: %w", b.TargetBranch, err)
+	}
+	if !up && b.BaseSha.Valid {
+		// Built on an earlier batch that landed as the forge's own commits.
+		if up, err = e.baseLanded(ctx, b); err != nil {
+			return err
+		}
 	}
 	if !up {
 		if e.retryMoved(ctx, b, "before landing") {
@@ -1218,6 +1263,9 @@ func (e *Engine) HandleFail(ctx context.Context, b *pg.Batch, failedCheck, targe
 	if b.State != pg.BatchStateTesting {
 		return nil
 	}
+	if wait, err := e.awaitsPredecessor(ctx, b); err != nil || wait {
+		return err
+	}
 	if len(b.CurrentIds) == 1 {
 		entries, _ := e.Queue.GetEntriesByIDs(ctx, b.CurrentIds)
 		if len(entries) == 1 {
@@ -1326,9 +1374,20 @@ func (e *Engine) ReconcileLive(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	branches := map[string]bool{}
 	for i := range bs {
-		b := &bs[i]
-		unlock := e.lock(b.TargetBranch)
+		unlock := e.lock(bs[i].TargetBranch)
+		branches[bs[i].TargetBranch] = true
+		// Building a batch rebuilds the ones on top of it, so reread each row.
+		b, err := e.Queue.GetBatch(ctx, bs[i].ID)
+		if err != nil {
+			unlock()
+			return err
+		}
+		if !isLive(b) {
+			unlock()
+			continue
+		}
 		switch b.State {
 		case pg.BatchStateForming:
 			slog.Info("batch reconcile: rebuilding forming batch", "batch", b.ID)
@@ -1343,6 +1402,14 @@ func (e *Engine) ReconcileLive(ctx context.Context) error {
 			}
 		}
 		unlock()
+	}
+	for branch := range branches {
+		unlock := e.lock(branch)
+		err := e.promoteFollowers(ctx, branch)
+		unlock()
+		if err != nil {
+			slog.Warn("batch reconcile: promote failed", "branch", branch, "err", err)
+		}
 	}
 	return nil
 }
@@ -1472,6 +1539,11 @@ func (e *Engine) finish(ctx context.Context, b *pg.Batch, build bool) error {
 	logutil.WarnIfErr(e.Forge.DeleteBranch(ctx, e.Owner, e.Repo, b.BranchName.String), "delete batch branch failed", "branch", b.BranchName.String)
 	slog.Info("batch done", "batch", b.ID, "landed", len(b.LandedIds),
 		"ejected", len(b.EjectedIds), "builds", b.Builds, "flaky", b.Flaky)
+	// The batch is done and saved; FormAndBuild promotes first on every poll,
+	// so a failure here only delays the batch on top.
+	if err := e.promoteFollowers(ctx, b.TargetBranch); err != nil {
+		slog.Warn("promote batches after batch done failed; the next poll retries", "batch", b.ID, "error", err)
+	}
 	if e.Advance != nil {
 		e.Advance()
 	}

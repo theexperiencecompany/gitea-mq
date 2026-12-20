@@ -18,12 +18,13 @@ import (
 // the live target, honouring f.conflict, and records every build's picks.
 func linearBuilds(f *fakeForge) *[][]forge.Pick {
 	var builds [][]forge.Pick
-	f.BuildLinearFn = func(_ context.Context, _, _, base string, picks []forge.Pick, _ string) (string, []forge.MergeStep, error) {
-		if base != "main" {
+	f.BuildLinearFn = func(_ context.Context, _, _, base string, picks []forge.Pick, branch string) (string, []forge.MergeStep, error) {
+		cur := f.tipOf(base)
+		if cur == "" {
 			return "", nil, fmt.Errorf("base = %q", base)
 		}
 		builds = append(builds, slices.Clone(picks))
-		tip, cur := "", f.target
+		tip := ""
 		steps := make([]forge.MergeStep, len(picks))
 		for i, p := range picks {
 			if f.conflict[p.Head] {
@@ -32,6 +33,9 @@ func linearBuilds(f *fakeForge) *[][]forge.Pick {
 			}
 			cur = fmt.Sprintf("l(%s,%s)", cur, p.Head)
 			tip = cur
+		}
+		if tip != "" {
+			f.branches[branch] = tip
 		}
 		return tip, steps, nil
 	}

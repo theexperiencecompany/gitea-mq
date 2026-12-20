@@ -79,19 +79,25 @@ func (q *Queries) CountQueuePosition(ctx context.Context, arg CountQueuePosition
 }
 
 const createBatch = `-- name: CreateBatch :one
-INSERT INTO batches (repo_id, target_branch, member_ids, current_ids)
-VALUES ($1, $2, $3, $3)
-RETURNING id, repo_id, target_branch, state, member_ids, current_ids, pending, landed_ids, ejected_ids, branch_name, branch_sha, builds, ff_retries, flaky, created_at, testing_started_at
+INSERT INTO batches (repo_id, target_branch, member_ids, current_ids, base_batch_id)
+VALUES ($1, $2, $3, $3, $4)
+RETURNING id, repo_id, target_branch, state, member_ids, current_ids, pending, landed_ids, ejected_ids, branch_name, branch_sha, builds, ff_retries, flaky, created_at, testing_started_at, base_batch_id, base_sha
 `
 
 type CreateBatchParams struct {
-	RepoID       int64   `json:"repo_id"`
-	TargetBranch string  `json:"target_branch"`
-	MemberIds    []int64 `json:"member_ids"`
+	RepoID       int64       `json:"repo_id"`
+	TargetBranch string      `json:"target_branch"`
+	MemberIds    []int64     `json:"member_ids"`
+	BaseBatchID  pgtype.Int8 `json:"base_batch_id"`
 }
 
 func (q *Queries) CreateBatch(ctx context.Context, arg CreateBatchParams) (Batch, error) {
-	row := q.db.QueryRow(ctx, createBatch, arg.RepoID, arg.TargetBranch, arg.MemberIds)
+	row := q.db.QueryRow(ctx, createBatch,
+		arg.RepoID,
+		arg.TargetBranch,
+		arg.MemberIds,
+		arg.BaseBatchID,
+	)
 	var i Batch
 	err := row.Scan(
 		&i.ID,
@@ -110,6 +116,8 @@ func (q *Queries) CreateBatch(ctx context.Context, arg CreateBatchParams) (Batch
 		&i.Flaky,
 		&i.CreatedAt,
 		&i.TestingStartedAt,
+		&i.BaseBatchID,
+		&i.BaseSha,
 	)
 	return i, err
 }
@@ -201,7 +209,7 @@ func (q *Queries) EnqueuePR(ctx context.Context, arg EnqueuePRParams) (QueueEntr
 }
 
 const getBatch = `-- name: GetBatch :one
-SELECT id, repo_id, target_branch, state, member_ids, current_ids, pending, landed_ids, ejected_ids, branch_name, branch_sha, builds, ff_retries, flaky, created_at, testing_started_at FROM batches WHERE id = $1
+SELECT id, repo_id, target_branch, state, member_ids, current_ids, pending, landed_ids, ejected_ids, branch_name, branch_sha, builds, ff_retries, flaky, created_at, testing_started_at, base_batch_id, base_sha FROM batches WHERE id = $1
 `
 
 func (q *Queries) GetBatch(ctx context.Context, id int64) (Batch, error) {
@@ -224,6 +232,8 @@ func (q *Queries) GetBatch(ctx context.Context, id int64) (Batch, error) {
 		&i.Flaky,
 		&i.CreatedAt,
 		&i.TestingStartedAt,
+		&i.BaseBatchID,
+		&i.BaseSha,
 	)
 	return i, err
 }
@@ -339,8 +349,9 @@ func (q *Queries) GetHeadOfQueue(ctx context.Context, arg GetHeadOfQueueParams) 
 }
 
 const getLiveBatch = `-- name: GetLiveBatch :one
-SELECT id, repo_id, target_branch, state, member_ids, current_ids, pending, landed_ids, ejected_ids, branch_name, branch_sha, builds, ff_retries, flaky, created_at, testing_started_at FROM batches
+SELECT id, repo_id, target_branch, state, member_ids, current_ids, pending, landed_ids, ejected_ids, branch_name, branch_sha, builds, ff_retries, flaky, created_at, testing_started_at, base_batch_id, base_sha FROM batches
 WHERE repo_id = $1 AND target_branch = $2 AND state IN ('forming', 'testing')
+ORDER BY id LIMIT 1
 `
 
 type GetLiveBatchParams struct {
@@ -368,6 +379,8 @@ func (q *Queries) GetLiveBatch(ctx context.Context, arg GetLiveBatchParams) (Bat
 		&i.Flaky,
 		&i.CreatedAt,
 		&i.TestingStartedAt,
+		&i.BaseBatchID,
+		&i.BaseSha,
 	)
 	return i, err
 }
@@ -479,8 +492,9 @@ func (q *Queries) ListActiveEntriesByRepo(ctx context.Context, repoID int64) ([]
 }
 
 const listLiveBatchesByRepo = `-- name: ListLiveBatchesByRepo :many
-SELECT id, repo_id, target_branch, state, member_ids, current_ids, pending, landed_ids, ejected_ids, branch_name, branch_sha, builds, ff_retries, flaky, created_at, testing_started_at FROM batches
+SELECT id, repo_id, target_branch, state, member_ids, current_ids, pending, landed_ids, ejected_ids, branch_name, branch_sha, builds, ff_retries, flaky, created_at, testing_started_at, base_batch_id, base_sha FROM batches
 WHERE repo_id = $1 AND state IN ('forming', 'testing')
+ORDER BY id
 `
 
 func (q *Queries) ListLiveBatchesByRepo(ctx context.Context, repoID int64) ([]Batch, error) {
@@ -509,6 +523,58 @@ func (q *Queries) ListLiveBatchesByRepo(ctx context.Context, repoID int64) ([]Ba
 			&i.Flaky,
 			&i.CreatedAt,
 			&i.TestingStartedAt,
+			&i.BaseBatchID,
+			&i.BaseSha,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listLiveBatchesForBranch = `-- name: ListLiveBatchesForBranch :many
+SELECT id, repo_id, target_branch, state, member_ids, current_ids, pending, landed_ids, ejected_ids, branch_name, branch_sha, builds, ff_retries, flaky, created_at, testing_started_at, base_batch_id, base_sha FROM batches
+WHERE repo_id = $1 AND target_branch = $2 AND state IN ('forming', 'testing')
+ORDER BY id
+`
+
+type ListLiveBatchesForBranchParams struct {
+	RepoID       int64  `json:"repo_id"`
+	TargetBranch string `json:"target_branch"`
+}
+
+func (q *Queries) ListLiveBatchesForBranch(ctx context.Context, arg ListLiveBatchesForBranchParams) ([]Batch, error) {
+	rows, err := q.db.Query(ctx, listLiveBatchesForBranch, arg.RepoID, arg.TargetBranch)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []Batch
+	for rows.Next() {
+		var i Batch
+		if err := rows.Scan(
+			&i.ID,
+			&i.RepoID,
+			&i.TargetBranch,
+			&i.State,
+			&i.MemberIds,
+			&i.CurrentIds,
+			&i.Pending,
+			&i.LandedIds,
+			&i.EjectedIds,
+			&i.BranchName,
+			&i.BranchSha,
+			&i.Builds,
+			&i.FfRetries,
+			&i.Flaky,
+			&i.CreatedAt,
+			&i.TestingStartedAt,
+			&i.BaseBatchID,
+			&i.BaseSha,
 		); err != nil {
 			return nil, err
 		}
@@ -623,9 +689,11 @@ UPDATE batches SET
     builds = $9,
     ff_retries = $10,
     flaky = $11,
-    testing_started_at = $12
+    testing_started_at = $12,
+    base_batch_id = $13,
+    base_sha = $14
 WHERE id = $1 AND state IN ('forming', 'testing')
-RETURNING id, repo_id, target_branch, state, member_ids, current_ids, pending, landed_ids, ejected_ids, branch_name, branch_sha, builds, ff_retries, flaky, created_at, testing_started_at
+RETURNING id, repo_id, target_branch, state, member_ids, current_ids, pending, landed_ids, ejected_ids, branch_name, branch_sha, builds, ff_retries, flaky, created_at, testing_started_at, base_batch_id, base_sha
 `
 
 type SaveBatchParams struct {
@@ -641,6 +709,8 @@ type SaveBatchParams struct {
 	FfRetries        int32              `json:"ff_retries"`
 	Flaky            bool               `json:"flaky"`
 	TestingStartedAt pgtype.Timestamptz `json:"testing_started_at"`
+	BaseBatchID      pgtype.Int8        `json:"base_batch_id"`
+	BaseSha          pgtype.Text        `json:"base_sha"`
 }
 
 func (q *Queries) SaveBatch(ctx context.Context, arg SaveBatchParams) (Batch, error) {
@@ -657,6 +727,8 @@ func (q *Queries) SaveBatch(ctx context.Context, arg SaveBatchParams) (Batch, er
 		arg.FfRetries,
 		arg.Flaky,
 		arg.TestingStartedAt,
+		arg.BaseBatchID,
+		arg.BaseSha,
 	)
 	var i Batch
 	err := row.Scan(
@@ -676,6 +748,8 @@ func (q *Queries) SaveBatch(ctx context.Context, arg SaveBatchParams) (Batch, er
 		&i.Flaky,
 		&i.CreatedAt,
 		&i.TestingStartedAt,
+		&i.BaseBatchID,
+		&i.BaseSha,
 	)
 	return i, err
 }

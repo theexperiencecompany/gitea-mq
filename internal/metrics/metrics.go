@@ -81,6 +81,12 @@ var (
 		Help:      "Batch branches built for CI, including bisection rebuilds.",
 	}, repoLabels)
 
+	followerRebuilds = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "batch_follower_rebuilds_total",
+		Help:      "Parallel batches rebuilt because the batch they were built on changed or did not land as tested.",
+	}, append(repoLabels, "reason"))
+
 	batchFailFast = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: namespace,
 		Name:      "batch_fail_fast_total",
@@ -113,6 +119,19 @@ func Dequeued(kind forge.Kind, owner, repo string, entry *pg.QueueEntry, reason 
 		mergedDuration.WithLabelValues(string(kind), owner, repo).
 			Observe(time.Since(entry.EnqueuedAt.Time).Seconds())
 	}
+}
+
+// Why a batch built on another batch was rebuilt.
+type RebuildReason string
+
+const (
+	RebuildBaseChanged   RebuildReason = "base_rebuilt"
+	RebuildBaseNotLanded RebuildReason = "base_not_landed"
+)
+
+// FollowerRebuilt records a parallel batch rebuilt for reason.
+func FollowerRebuilt(kind forge.Kind, owner, repo string, reason RebuildReason) {
+	followerRebuilds.WithLabelValues(string(kind), owner, repo, string(reason)).Inc()
 }
 
 // BatchFailedFast records a batch failed early by the check run named check.
@@ -153,7 +172,7 @@ func Handler(stats StatsSource, repos RepoLister) http.Handler {
 	reg.MustRegister(
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
-		enqueued, dequeued, mergedDuration, batchBuilds, batchBuildErrors, landTreeMismatches, batchFailFast,
+		enqueued, dequeued, mergedDuration, batchBuilds, batchBuildErrors, landTreeMismatches, batchFailFast, followerRebuilds,
 		&stateCollector{stats: stats, repos: repos, seen: map[branchRef]struct{}{}},
 	)
 	return promhttp.HandlerFor(reg, promhttp.HandlerOpts{})

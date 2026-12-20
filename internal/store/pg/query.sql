@@ -112,8 +112,8 @@ DELETE FROM check_statuses
 WHERE id IN (SELECT id FROM check_statuses WHERE queue_entry_id = ANY(@ids::bigint[]) ORDER BY id FOR UPDATE);
 
 -- name: CreateBatch :one
-INSERT INTO batches (repo_id, target_branch, member_ids, current_ids)
-VALUES ($1, $2, $3, $3)
+INSERT INTO batches (repo_id, target_branch, member_ids, current_ids, base_batch_id)
+VALUES ($1, $2, $3, $3, $4)
 RETURNING *;
 
 -- name: AppendBatchMembers :exec
@@ -125,11 +125,18 @@ SELECT * FROM batches WHERE id = $1;
 
 -- name: GetLiveBatch :one
 SELECT * FROM batches
-WHERE repo_id = $1 AND target_branch = $2 AND state IN ('forming', 'testing');
+WHERE repo_id = $1 AND target_branch = $2 AND state IN ('forming', 'testing')
+ORDER BY id LIMIT 1;
+
+-- name: ListLiveBatchesForBranch :many
+SELECT * FROM batches
+WHERE repo_id = $1 AND target_branch = $2 AND state IN ('forming', 'testing')
+ORDER BY id;
 
 -- name: ListLiveBatchesByRepo :many
 SELECT * FROM batches
-WHERE repo_id = $1 AND state IN ('forming', 'testing');
+WHERE repo_id = $1 AND state IN ('forming', 'testing')
+ORDER BY id;
 
 -- name: SaveBatch :one
 UPDATE batches SET
@@ -143,7 +150,9 @@ UPDATE batches SET
     builds = $9,
     ff_retries = $10,
     flaky = $11,
-    testing_started_at = $12
+    testing_started_at = $12,
+    base_batch_id = $13,
+    base_sha = $14
 WHERE id = $1 AND state IN ('forming', 'testing')
 RETURNING *;
 

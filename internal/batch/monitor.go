@@ -32,6 +32,10 @@ func (e *Engine) HandleCheck(ctx context.Context, entry *pg.QueueEntry, checkCtx
 	if err := e.Queue.SaveCheckStatus(ctx, entry.ID, checkCtx, state, targetURL); err != nil {
 		return err
 	}
+	// A follower's results are decided once the batch under it is.
+	if wait, err := e.awaitsPredecessor(ctx, b); err != nil || wait {
+		return err
+	}
 	if e.failsFast(checkCtx, c) {
 		slog.Warn("batch failing fast", "batch", b.ID, "sha", b.BranchSha.String, "check", checkCtx,
 			"conclusion", c.Conclusion, "url", targetURL, "prs", len(b.CurrentIds))

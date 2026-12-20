@@ -21,34 +21,46 @@ import (
 // fast-forward is accepted iff the new SHA contains the current target tip.
 type fakeForge struct {
 	*forge.MockForge
-	target   string // current tip of main
+	target   string            // current tip of main
+	branches map[string]string // batch branch -> tip
 	conflict map[string]bool
 	merged   map[int64]bool // PR -> reported merged by GetPR
+}
+
+// tipOf resolves a build base: main, a batch branch it built, or a SHA.
+func (f *fakeForge) tipOf(base string) string {
+	if base == "main" {
+		return f.target
+	}
+	if tip, ok := f.branches[base]; ok {
+		return tip
+	}
+	return base
 }
 
 func newFakeForge() *fakeForge {
 	f := &fakeForge{
 		MockForge: &forge.MockForge{},
 		target:    "main0",
+		branches:  map[string]string{},
 		conflict:  map[string]bool{},
 		merged:    map[int64]bool{},
 	}
-	var tip string
-	f.CreateMergeBranchFn = func(_ context.Context, _, _, _, head, _ string) (string, bool, error) {
+	f.CreateMergeBranchFn = func(_ context.Context, _, _, base, head, branch string) (string, bool, error) {
 		if f.conflict[head] {
 			return "", true, nil
 		}
-		// Seed from the live target tip so each rebuild reflects what
+		// Seed from the live base tip so each rebuild reflects what
 		// HandlePass already landed.
-		tip = fmt.Sprintf("m(%s,%s)", f.target, head)
-		return tip, false, nil
+		f.branches[branch] = fmt.Sprintf("m(%s,%s)", f.tipOf(base), head)
+		return f.branches[branch], false, nil
 	}
-	f.MergeIntoFn = func(_ context.Context, _, _, _, head string) (string, bool, error) {
+	f.MergeIntoFn = func(_ context.Context, _, _, branch, head string) (string, bool, error) {
 		if f.conflict[head] {
 			return "", true, nil
 		}
-		tip = fmt.Sprintf("m(%s,%s)", tip, head)
-		return tip, false, nil
+		f.branches[branch] = fmt.Sprintf("m(%s,%s)", f.branches[branch], head)
+		return f.branches[branch], false, nil
 	}
 	f.FastForwardFn = func(_ context.Context, _, _, _, sha string) error {
 		if !strings.Contains(sha, f.target) {

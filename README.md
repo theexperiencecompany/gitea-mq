@@ -128,6 +128,7 @@ Variables marked `/ _FILE` can instead be read from the file named by
 | `GITEA_MQ_PRIORITY_LABEL` | no | - | PRs carrying this label are tested ahead of unlabelled ones, without interrupting running tests |
 | `GITEA_MQ_LABEL_PREFIX` | no | `mq/` | Prefix of the queue state labels set on PRs (see [Queue labels](#queue-labels)); set to `none` to disable |
 | `GITEA_MQ_BATCH_MAX` | no | `1` | Max PRs tested together as one batch. `1` = batching off (legacy behaviour). `0` = everything currently queued |
+| `GITEA_MQ_BATCH_PARALLEL` | no | `1` | How many batches of a branch test at once; each one after the first is built on the tested tip of the one before. Needs `GITEA_MQ_BATCH_MAX` ≠ 1. See [Parallel batches](#parallel-batches) |
 | `GITEA_MQ_FAIL_FAST` | no | `false` | Fail a testing batch on its first failed GitHub Actions job instead of waiting for the required checks. See [Fail fast](#fail-fast) |
 | `GITEA_MQ_FAIL_FAST_IGNORE` | no | (empty) | Comma-separated check-run names that never trip `GITEA_MQ_FAIL_FAST` |
 | `GITEA_MQ_EJECT_HINT` | no | (empty) | A line added to every failed-check ejection comment; `{pr}` becomes the PR number, e.g. ``Reproduce: `mise ci:status {pr}` `` |
@@ -209,6 +210,26 @@ On the merge-API build (without linear history), GitHub's 409 counts as a
 conflict only when it says "Merge conflict". A 409 for a missing `workflows`
 permission removes that PR with `missing_permission`; any other error fails
 the whole build, which is retried, so nobody is ejected for it.
+
+### Parallel batches
+
+With `GITEA_MQ_BATCH_PARALLEL=2`, PRs queued while batch N tests form batch
+N+1 at once, built on N's tested tip instead of the target, and tested at
+the same time (upstream discussion: #178).
+
+- N+1's result waits while N is undecided: N's culprit is in N+1 too, so a
+  red N+1 ejects nobody yet.
+- If N lands exactly as tested, the target is N+1's base and N+1 lands on its
+  own result, without a rebuild. In squash-each mode the target gets the
+  forge's own commits, so the check is that its tree equals N's tested tree.
+- If N fails, bisects or lands only partly, N+1's runs are cancelled and it is
+  rebuilt: on each new build of N while N is live, and on the target as it
+  stands once N is done.
+- Stacks still test alone: no batch is built on a stack, and a stack top at
+  the head of the queue waits for its own turn. Late joiners only join the
+  newest batch.
+- `gitea_mq_batch_follower_rebuilds_total{reason}` counts the rebuilds
+  (`base_rebuilt`, `base_not_landed`); each is logged with both batches.
 
 ### Fail fast
 
@@ -466,6 +487,7 @@ batch gauges additionally carry the target `branch`.
 | `gitea_mq_prs_dequeued_total{reason}` | counter | PRs that left the queue: `merged`, `closed`, `retargeted`, `pushed`, `cancelled`, `draft`, `blocked`, `check_failed`, `timeout`, `success_timeout`, `conflict`, `error`, `not_landed` (the forge accepted a landing that never showed up), `not_mergeable` (a stack member was blocked before its merge), `push_rejected` (the forge refused a linear batch push of this PR), `merge_refused` and `missing_permission` (the forge refused this PR's merge) |
 | `gitea_mq_merged_pr_queue_duration_seconds` | histogram | Enqueue-to-merge time for merged PRs |
 | `gitea_mq_batch_builds_total` | counter | Batch branches built, including bisection rebuilds |
+| `gitea_mq_batch_follower_rebuilds_total{reason}` | counter | Parallel batches rebuilt because the batch under them was rebuilt or did not land as tested |
 | `gitea_mq_batch_fail_fast_total{check}` | counter | Batches failed early by their first failed GitHub Actions job (`GITEA_MQ_FAIL_FAST`) |
 | `gitea_mq_land_tree_mismatches_total` | counter | Squash-each landings that left the target on a tree other than the tested one |
 | `gitea_mq_batch_build_errors_total` | counter | Batch builds that failed as a whole (clone, fetch, push) and are retried on the next tick |

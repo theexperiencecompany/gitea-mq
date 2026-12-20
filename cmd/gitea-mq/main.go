@@ -68,6 +68,7 @@ func run() error {
 		"batch_join_window", cfg.BatchJoinWindow,
 		"batch_linear", cfg.BatchLinear,
 		"batch_land", cfg.BatchLand,
+		"batch_parallel", cfg.BatchParallel,
 		"fail_fast", cfg.FailFast,
 		"fail_fast_ignore", cfg.FailFastIgnore,
 	)
@@ -142,6 +143,7 @@ func run() error {
 		BatchJoinWindow:     cfg.BatchJoinWindow,
 		BatchLinear:         cfg.BatchLinear,
 		BatchSquashEach:     cfg.BatchLand == config.LandSquashEach,
+		BatchParallel:       cfg.BatchParallel,
 		FailFast:            cfg.FailFast,
 		FailFastIgnore:      cfg.FailFastIgnore,
 		EjectHint:           cfg.EjectHint,

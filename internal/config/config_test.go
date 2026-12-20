@@ -383,3 +383,27 @@ func TestLoad_FailFast(t *testing.T) {
 		t.Fatal("expected an error for a non-boolean GITEA_MQ_FAIL_FAST")
 	}
 }
+
+func TestLoad_BatchParallel(t *testing.T) {
+	setEnv(t, giteaEnv)
+	t.Setenv("GITEA_MQ_BATCH_MAX", "5")
+	cfg, err := Load()
+	if err != nil || cfg.BatchParallel != 1 {
+		t.Fatalf("default BatchParallel = %d, err %v", cfg.BatchParallel, err)
+	}
+	t.Setenv("GITEA_MQ_BATCH_PARALLEL", "2")
+	if cfg, err = Load(); err != nil || cfg.BatchParallel != 2 {
+		t.Fatalf("BatchParallel = %d, err %v", cfg.BatchParallel, err)
+	}
+	for _, bad := range []string{"0", "-1", "two"} {
+		t.Setenv("GITEA_MQ_BATCH_PARALLEL", bad)
+		if _, err := Load(); err == nil {
+			t.Fatalf("expected an error for %q", bad)
+		}
+	}
+	t.Setenv("GITEA_MQ_BATCH_PARALLEL", "2")
+	t.Setenv("GITEA_MQ_BATCH_MAX", "1")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "GITEA_MQ_BATCH_PARALLEL") {
+		t.Fatalf("BATCH_MAX=1 with parallel: err = %v", err)
+	}
+}
