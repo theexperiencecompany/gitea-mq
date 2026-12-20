@@ -384,7 +384,12 @@ func enqueuePR(ctx context.Context, deps *Deps, result *PollResult, pr *forge.PR
 	}
 	if hc.res != monitor.CheckSuccess {
 		if sayWhy {
-			markWaiting(ctx, deps, pr.Number, pr.HeadSHA, heldReason(ctx, deps, pr.Number, pr.HeadSHA, hc, true))
+			// The PR list carries no mergeability; read the PR itself.
+			fresh, err := deps.Forge.GetPR(ctx, deps.Owner, deps.Repo, pr.Number)
+			if err != nil {
+				slog.Warn("read PR mergeability for hold reason", "pr", pr.Number, "error", err)
+			}
+			markWaiting(ctx, deps, pr.Number, pr.HeadSHA, heldReason(deps, fresh, pr.Number, pr.HeadSHA, hc, true))
 		}
 		return
 	}
@@ -552,6 +557,29 @@ func stackMembersGreen(ctx context.Context, deps *Deps, result *PollResult, pr *
 	for i := range openPRs {
 		byNumber[openPRs[i].Number] = &openPRs[i]
 	}
+	// A conflict anywhere below wins over every member's checks: a member's
+	// green checks can predate its conflict, and the forge starts no CI on a
+	// PR that cannot merge. The PR list carries no mergeability, so each
+	// member is read on its own.
+	fresh := make(map[int64]*forge.PR, len(members))
+	for _, m := range members {
+		if m.Merged || m.Number == pr.Number {
+			continue
+		}
+		if _, ok := byNumber[m.Number]; !ok {
+			continue
+		}
+		member, err := deps.Forge.GetPR(ctx, deps.Owner, deps.Repo, m.Number)
+		if err != nil {
+			result.Errors = append(result.Errors, fmt.Errorf("read stack member #%d of PR #%d: %w", m.Number, pr.Number, err))
+			return false
+		}
+		fresh[m.Number] = member
+		if conflicting(member) {
+			markWaiting(ctx, deps, pr.Number, pr.HeadSHA, conflictStatus(member))
+			return false
+		}
+	}
 	for _, m := range members {
 		if m.Merged || m.Number == pr.Number {
 			continue
@@ -568,7 +596,7 @@ func stackMembersGreen(ctx context.Context, deps *Deps, result *PollResult, pr *
 		if hc.res == monitor.CheckSuccess {
 			continue
 		}
-		markWaiting(ctx, deps, pr.Number, pr.HeadSHA, heldReason(ctx, deps, m.Number, member.HeadSHA, hc, false))
+		markWaiting(ctx, deps, pr.Number, pr.HeadSHA, heldReason(deps, fresh[m.Number], m.Number, member.HeadSHA, hc, false))
 		return false
 	}
 	return true
@@ -1018,22 +1046,26 @@ func Run(ctx context.Context, deps *Deps, interval, idleInterval time.Duration) 
 // hold says the forge started none.
 const noChecksGrace = 5 * time.Minute
 
+// conflicting reports whether the forge says pr cannot merge into its base
+// (read from the PR itself; nil or an unknown answer is not a conflict).
+func conflicting(pr *forge.PR) bool {
+	return pr != nil && ((pr.Mergeable != nil && !*pr.Mergeable) || pr.MergeableState == "dirty")
+}
+
+func conflictStatus(pr *forge.PR) string {
+	return fmt.Sprintf("Not queued: #%d conflicts with %s: merge %s into it", pr.Number, pr.BaseBranch, pr.BaseBranch)
+}
+
 // heldReason says why PR number (the labelled PR itself when self, else a
 // stack member below it) is not green yet: a conflict with its base first
 // (the forge then starts no CI), then failed checks, then checks the forge
-// never started, else checks still running.
-func heldReason(ctx context.Context, deps *Deps, number int64, sha string, hc headChecks, self bool) string {
-	unknown := true
-	pr, err := deps.Forge.GetPR(ctx, deps.Owner, deps.Repo, number)
-	switch {
-	case err != nil:
-		slog.Warn("read PR mergeability for hold reason", "pr", number, "error", err)
-	case pr != nil:
-		if (pr.Mergeable != nil && !*pr.Mergeable) || pr.MergeableState == "dirty" {
-			return fmt.Sprintf("Not queued: #%d conflicts with %s: merge %s into it", number, pr.BaseBranch, pr.BaseBranch)
-		}
-		unknown = pr.Mergeable == nil
+// never started, else checks still running. fresh is the PR read by itself
+// (nil when that failed): only it carries mergeability.
+func heldReason(deps *Deps, fresh *forge.PR, number int64, sha string, hc headChecks, self bool) string {
+	if conflicting(fresh) {
+		return conflictStatus(fresh)
 	}
+	unknown := fresh == nil || fresh.Mergeable == nil
 	if hc.res == monitor.CheckFailure {
 		if self {
 			return checksFailedStatus(hc.failed)

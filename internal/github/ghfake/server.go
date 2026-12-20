@@ -512,11 +512,10 @@ func prJSON(owner, name string, p *PR) map[string]any {
 			"ref": p.HeadRef, "sha": p.HeadSHA,
 			"repo": map[string]any{"full_name": owner + "/" + name},
 		},
-		"base":            map[string]any{"ref": p.BaseRef},
-		"auto_merge":      am,
-		"labels":          labelsJSON(p.Labels),
-		"draft":           p.Draft,
-		"mergeable_state": p.MergeableState,
+		"base":       map[string]any{"ref": p.BaseRef},
+		"auto_merge": am,
+		"labels":     labelsJSON(p.Labels),
+		"draft":      p.Draft,
 	}
 }
 
@@ -536,6 +535,7 @@ func (s *Server) hListPRs(w http.ResponseWriter, r *http.Request) {
 	state := r.URL.Query().Get("state")
 	s.mu.Lock()
 	out := make([]map[string]any, 0, len(rp.PRs))
+	// Like GitHub, the list carries no mergeability: only GET computes it.
 	for _, p := range rp.PRs {
 		if state != "" && state != "all" && p.State != state {
 			continue
@@ -559,7 +559,20 @@ func (s *Server) hGetPR(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	writeJSON(w, 200, prJSON(rp.Owner, rp.Name, p))
+	out := prJSON(rp.Owner, rp.Name, p)
+	// GitHub's REST mergeable: null until computed, false on a conflict.
+	switch p.Mergeable {
+	case "CONFLICTING":
+		out["mergeable"] = false
+	case "MERGEABLE":
+		out["mergeable"] = true
+	default:
+		out["mergeable"] = nil
+	}
+	if p.MergeableState != "" {
+		out["mergeable_state"] = p.MergeableState
+	}
+	writeJSON(w, 200, out)
 }
 
 func (s *Server) hEditPR(w http.ResponseWriter, r *http.Request) {

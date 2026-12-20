@@ -199,3 +199,45 @@ func TestHoldReasonsForConflictsAndMissingChecks(t *testing.T) {
 		})
 	}
 }
+
+// GAIA #2423 again: the bottom member's checks were green from before it
+// started to conflict, so the reason named a higher member's checks. A
+// conflict anywhere below wins over every member's checks.
+func TestHeldStackReportsALowerConflictFirst(t *testing.T) {
+	deps, mock, _, ctx, _ := setupLabelTest(t)
+	mock.KindVal = forge.KindGithub
+	no := false
+	mock.ListOpenPRsFn = func(context.Context, string, string) ([]forge.PR, error) {
+		return []forge.PR{
+			{Number: 1, State: "open", HeadBranch: "b1", HeadSHA: "h1", BaseBranch: "main"},
+			{Number: 2, State: "open", HeadBranch: "b2", HeadSHA: "h2", BaseBranch: "b1"},
+			{Number: 7, State: "open", HeadBranch: "b7", HeadSHA: "h7", BaseBranch: "b2", Labels: []string{"merge-queue"}},
+		}, nil
+	}
+	mock.ResolveStackFn = func(context.Context, string, string, int64) (*forge.Stack, error) {
+		return &forge.Stack{BaseBranch: "main", PRs: []forge.StackPR{{Number: 1, HeadSHA: "h1"}, {Number: 2, HeadSHA: "h2"}, {Number: 7, HeadSHA: "h7"}}}, nil
+	}
+	mock.GetPRFn = func(_ context.Context, _, _ string, n int64) (*forge.PR, error) {
+		pr := forge.PR{Number: n, State: "open", BaseBranch: map[int64]string{1: "main", 2: "b1", 7: "b2"}[n]}
+		if n == 1 {
+			pr.Mergeable, pr.MergeableState = &no, "dirty"
+		}
+		return &pr, nil
+	}
+	mock.GetRequiredChecksFn = func(context.Context, string, string, string) ([]string, error) {
+		return []string{"ci"}, nil
+	}
+	mock.GetCheckStatesFn = func(_ context.Context, _, _, sha string) (map[string]forge.Check, error) {
+		if sha == "h2" {
+			return map[string]forge.Check{"ci": {State: pg.CheckStatePending}}, nil
+		}
+		return map[string]forge.Check{"ci": {State: pg.CheckStateSuccess}}, nil
+	}
+	if _, err := poller.PollOnce(ctx, deps); err != nil {
+		t.Fatal(err)
+	}
+	want := "Not queued: #1 conflicts with main: merge main into it"
+	if got := mqStatuses(mock, "h7"); len(got) != 1 || got[0] != want {
+		t.Fatalf("statuses on h7 = %q, want %q", got, want)
+	}
+}

@@ -625,3 +625,19 @@ func TestForge_SetPRBase(t *testing.T) {
 		t.Fatalf("err = %v, want a refusal quoting GitHub", err)
 	}
 }
+
+// Like GitHub, the PR list carries no mergeability; only GET /pulls/{n} does,
+// and a conflict reads mergeable false, mergeable_state dirty (seen live).
+func TestForge_MergeabilityOnlyFromGetPR(t *testing.T) {
+	srv, f := newTestForge(t)
+	srv.AddPR("org", "app", ghfake.PR{Number: 1, HeadSHA: "sha1", BaseRef: "main", Mergeable: "CONFLICTING", MergeableState: "dirty"})
+	ctx := context.Background()
+	prs, err := f.ListOpenPRs(ctx, "org", "app")
+	if err != nil || len(prs) != 1 || prs[0].Mergeable != nil || prs[0].MergeableState != "" {
+		t.Fatalf("listed PR = %+v, %v: the list must not carry mergeability", prs, err)
+	}
+	pr, err := f.GetPR(ctx, "org", "app", 1)
+	if err != nil || pr.Mergeable == nil || *pr.Mergeable || pr.MergeableState != "dirty" {
+		t.Fatalf("GetPR = %+v, %v", pr, err)
+	}
+}
