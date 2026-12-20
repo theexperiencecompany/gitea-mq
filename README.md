@@ -228,7 +228,10 @@ permission; without it gitea-mq logs that and carries on. Counted per check in
 A PR removed for a red build gets a comment naming each failed GitHub Actions
 job on the build, linked, with its first five failure annotations
 (`path:line: message`, then "+N more"), or else the job's output title and
-summary. Without any it names the check that decided the build, as before.
+summary. The runner's own "Process completed with exit code N." is left out,
+a finding repeated by several jobs is shown once, and required checks (a gate
+that repeats its jobs' findings) come last. Without any failed job it names
+the check that decided the build, as before.
 
 Trade-offs and prerequisites:
 

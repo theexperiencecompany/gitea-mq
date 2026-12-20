@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -356,9 +357,13 @@ func mergeHead(ctx context.Context, c *gh.Client, owner, name, branch, headSHA s
 	return commit.GetSHA(), false, nil
 }
 
+// runnerExitAnnotation is the failure annotation the Actions runner adds to
+// every failed job; it says nothing the job's own findings don't.
+var runnerExitAnnotation = regexp.MustCompile(`^Process completed with exit code \d+\.?$`)
+
 // FailedChecks lists the GitHub Actions check runs on sha that failed, with
-// their failure-level annotations (the first maxFindings), else their output.
-func (f *githubForge) FailedChecks(ctx context.Context, owner, name, sha string, maxFindings int) ([]forge.FailedCheck, error) {
+// their failure-level annotations and their output.
+func (f *githubForge) FailedChecks(ctx context.Context, owner, name, sha string) ([]forge.FailedCheck, error) {
 	c, err := f.app.ClientForRepo(owner, name)
 	if err != nil {
 		return nil, err
@@ -380,11 +385,7 @@ func (f *githubForge) FailedChecks(ctx context.Context, owner, name, sha string,
 			if err != nil {
 				return nil, fmt.Errorf("list annotations of check run %d: %w", cr.GetID(), err)
 			}
-			if a.GetAnnotationLevel() != "failure" {
-				continue
-			}
-			if len(fc.Findings) == maxFindings {
-				fc.MoreFindings++
+			if a.GetAnnotationLevel() != "failure" || runnerExitAnnotation.MatchString(a.GetMessage()) {
 				continue
 			}
 			fc.Findings = append(fc.Findings, fmt.Sprintf("%s:%d: %s", a.GetPath(), a.GetStartLine(), a.GetMessage()))

@@ -100,13 +100,11 @@ type RunCanceller interface {
 	CancelRuns(ctx context.Context, owner, repo, branch, sha string) (int, error)
 }
 
-// FailedCheck is a CI job that failed on a commit and what it reported:
-// up to the requested number of failure findings ("path:line: message") with
-// the count left out, else its output title and summary.
+// FailedCheck is a CI job that failed on a commit and what it reported: its
+// failure findings ("path:line: message"), and its output title and summary.
 type FailedCheck struct {
 	Name, URL      string
 	Findings       []string
-	MoreFindings   int
 	Title, Summary string
 }
 
@@ -114,7 +112,7 @@ type FailedCheck struct {
 // jobs failed on a commit and why (GitHub Actions check runs and their
 // annotations), so an ejection can tell the author what to fix.
 type FailureReporter interface {
-	FailedChecks(ctx context.Context, owner, repo, sha string, maxFindings int) ([]FailedCheck, error)
+	FailedChecks(ctx context.Context, owner, repo, sha string) ([]FailedCheck, error)
 }
 
 // FailedConclusion reports whether a check run conclusion is a failure of the

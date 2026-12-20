@@ -571,7 +571,11 @@ func TestForge_FailedChecks(t *testing.T) {
 	srv.Repo("org", "app").CheckRuns["sha1"] = []*ghfake.CheckRun{
 		{
 			ID: 1, Name: "lint-python", Status: "completed", Conclusion: "failure", App: "github-actions", DetailsURL: "https://ci/1",
-			Annotations: append([]ghfake.Annotation{{Path: "a.py", StartLine: 3, Level: "warning", Message: "style"}}, ann(7)...),
+			Annotations: append([]ghfake.Annotation{
+				{Path: "a.py", StartLine: 3, Level: "warning", Message: "style"},
+				{Path: ".github", StartLine: 1, Level: "failure", Message: "Process completed with exit code 1."},
+				{Path: ".github", StartLine: 1, Level: "failure", Message: "Process completed with exit code 137"},
+			}, ann(7)...),
 		},
 		{
 			ID: 2, Name: "test-python (integration)", Status: "completed", Conclusion: "timed_out", App: "github-actions", DetailsURL: "https://ci/2",
@@ -585,7 +589,7 @@ func TestForge_FailedChecks(t *testing.T) {
 	if !ok {
 		t.Fatal("github forge does not report failed checks")
 	}
-	got, err := fr.FailedChecks(context.Background(), "org", "app", "sha1", 5)
+	got, err := fr.FailedChecks(context.Background(), "org", "app", "sha1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -593,8 +597,8 @@ func TestForge_FailedChecks(t *testing.T) {
 		t.Fatalf("failed checks = %+v, want the two failed Actions jobs", got)
 	}
 	lint := got[0]
-	if lint.URL != "https://ci/1" || len(lint.Findings) != 5 || lint.MoreFindings != 2 || lint.Findings[0] != "apps/api/x.py:1: assert 0" {
-		t.Fatalf("lint = %+v, want 5 failure annotations and +2", lint)
+	if lint.URL != "https://ci/1" || len(lint.Findings) != 7 || lint.Findings[0] != "apps/api/x.py:1: assert 0" {
+		t.Fatalf("lint = %+v, want its 7 failure annotations without the runner's exit-code line", lint)
 	}
 	if it := got[1]; len(it.Findings) != 0 || it.Title != "Timed out" || it.Summary != "The job exceeded 40 minutes." {
 		t.Fatalf("integration = %+v, want its output", it)

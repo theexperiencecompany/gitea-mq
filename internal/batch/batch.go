@@ -21,6 +21,7 @@ import (
 	"github.com/Mic92/gitea-mq/internal/logutil"
 	"github.com/Mic92/gitea-mq/internal/merge"
 	"github.com/Mic92/gitea-mq/internal/metrics"
+	"github.com/Mic92/gitea-mq/internal/monitor"
 	"github.com/Mic92/gitea-mq/internal/queue"
 	"github.com/Mic92/gitea-mq/internal/store/pg"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -1130,13 +1131,7 @@ const maxFindings = 5
 // failed: each failed CI job on the build, linked, with its first findings or
 // else its output. Without any it names the check that decided the build.
 func (e *Engine) checkFailedComment(ctx context.Context, b *pg.Batch, pr int64, failedCheck, targetURL string) string {
-	var checks []forge.FailedCheck
-	if fr, ok := e.Forge.(forge.FailureReporter); ok {
-		var err error
-		if checks, err = fr.FailedChecks(ctx, e.Owner, e.Repo, b.BranchSha.String, maxFindings); err != nil {
-			slog.Warn("list failed checks for eject comment", "batch", b.ID, "sha", b.BranchSha.String, "error", err)
-		}
-	}
+	checks := e.failedChecks(ctx, b)
 	var c strings.Builder
 	if len(checks) == 0 {
 		ref := failedCheck
@@ -1153,11 +1148,11 @@ func (e *Engine) checkFailedComment(ctx context.Context, b *pg.Batch, pr int64, 
 					c.WriteString(": " + out)
 				}
 			}
-			for _, f := range fc.Findings {
+			for _, f := range fc.Findings[:min(len(fc.Findings), maxFindings)] {
 				fmt.Fprintf(&c, "\n  - `%s`", f)
 			}
-			if fc.MoreFindings > 0 {
-				fmt.Fprintf(&c, "\n  - +%d more", fc.MoreFindings)
+			if more := len(fc.Findings) - maxFindings; more > 0 {
+				fmt.Fprintf(&c, "\n  - +%d more", more)
 			}
 		}
 	}
@@ -1165,6 +1160,44 @@ func (e *Engine) checkFailedComment(ctx context.Context, b *pg.Batch, pr int64, 
 		c.WriteString("\n\n" + strings.ReplaceAll(e.EjectHint, "{pr}", strconv.FormatInt(pr, 10)))
 	}
 	return c.String()
+}
+
+// failedChecks returns the failed CI jobs of b's build for the eject comment:
+// required checks (an aggregate gate repeating its jobs' findings) last, and
+// each finding only under the first job that reports it.
+func (e *Engine) failedChecks(ctx context.Context, b *pg.Batch) []forge.FailedCheck {
+	fr, ok := e.Forge.(forge.FailureReporter)
+	if !ok {
+		return nil
+	}
+	checks, err := fr.FailedChecks(ctx, e.Owner, e.Repo, b.BranchSha.String)
+	if err != nil {
+		slog.Warn("list failed checks for eject comment", "batch", b.ID, "sha", b.BranchSha.String, "error", err)
+		return nil
+	}
+	required, err := monitor.ResolveRequiredChecks(ctx, e.Forge, e.Owner, e.Repo, b.TargetBranch, e.FallbackChecks)
+	if err != nil {
+		slog.Warn("resolve required checks for eject comment", "batch", b.ID, "error", err)
+	}
+	slices.SortStableFunc(checks, func(a, b forge.FailedCheck) int {
+		return cmp.Compare(boolInt(slices.Contains(required, a.Name)), boolInt(slices.Contains(required, b.Name)))
+	})
+	seen := map[string]bool{}
+	for i := range checks {
+		checks[i].Findings = slices.DeleteFunc(slices.Clone(checks[i].Findings), func(f string) bool {
+			dup := seen[f]
+			seen[f] = true
+			return dup
+		})
+	}
+	return checks
+}
+
+func boolInt(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
 }
 
 // checkOutput is a failed job's output title and the first line of its
