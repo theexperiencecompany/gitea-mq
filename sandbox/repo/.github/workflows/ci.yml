@@ -1,0 +1,44 @@
+# The sandbox's whole CI, shaped like gaia's: lanes behind one required
+# quality-gate, plus the required "Validate PR Title". Failure on demand:
+#   FAIL           in the tree: the lint lane fails everywhere
+#   FAIL_IN_QUEUE  in the tree: the lint lane fails only on a queue batch push
+#   SLOW           in the tree: the slow lane takes 90 s (to see fail-fast)
+name: CI
+on:
+  pull_request:
+  push:
+    branches: ["gitea-mq/**"]
+permissions:
+  contents: read
+jobs:
+  title:
+    name: Validate PR Title
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - run: echo ok
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Fail on demand
+        run: |
+          if [ -e FAIL ]; then echo "::error file=FAIL::FAIL is in the tree"; exit 1; fi
+          if [ -e FAIL_IN_QUEUE ] && [ "$GITHUB_EVENT_NAME" = push ]; then
+            echo "::error file=FAIL_IN_QUEUE::FAIL_IN_QUEUE is in the batch"; exit 1
+          fi
+  slow:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: if [ -e SLOW ]; then sleep 90; fi
+  gate:
+    name: quality-gate
+    needs: [lint, slow]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - run: test "${{ needs.lint.result }}" = success && test "${{ needs.slow.result }}" = success

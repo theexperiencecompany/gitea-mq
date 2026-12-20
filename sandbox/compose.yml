@@ -1,0 +1,28 @@
+# The sandbox queue on gaia-home-server (~/gitea-mq-sandbox). Same shape as
+# production's /opt/gitea-mq; the image is whatever candidate is under test.
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    env_file: .env
+    volumes: [db:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+  gitea-mq:
+    image: ${IMAGE:?set IMAGE to the gitea-mq image under test}
+    restart: unless-stopped
+    mem_limit: 512m
+    env_file: .env
+    ports: ["127.0.0.1:8090:8080"]
+    depends_on:
+      db:
+        condition: service_healthy
+    volumes:
+      - cache:/var/cache/gitea-mq
+      - ./github-app.pem:/run/secrets/github-app.pem:ro
+volumes:
+  db:
+  cache:
