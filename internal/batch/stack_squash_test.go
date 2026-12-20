@@ -13,43 +13,54 @@ import (
 	"github.com/Mic92/gitea-mq/internal/store/pg"
 )
 
+// syncStackRefusal is GitHub's answer to PUT /pulls/{n}/merge on a stacked PR
+// (live, GAIA batch 49).
+const syncStackRefusal = "Merging stacked PRs via this endpoint is not supported. Use the asynchronous merge endpoint instead."
+
 // stackSquashSetup queues the top #30 of the stack #28 <- #29 <- #30 in
-// squash-each mode. Like GitHub, the fake merges a member only once its base
-// is main.
+// squash-each mode. Like GitHub, the fake refuses the sync merge endpoint for
+// stack members and lands the whole stack, one squash commit per member,
+// through the async stack merge.
 func stackSquashSetup(t *testing.T) (*batch.Engine, *squashFake, *[][]forge.Pick, context.Context) {
 	t.Helper()
 	e, f, builds, ctx := squashSetup(t, 30)
 	stackFor(f.fakeForge, 30)
-	e.StackMergedPollInterval, e.StackMergedPollAttempts = 1, 1
-	base := map[int64]string{28: "main", 29: "b28", 30: "b29"}
+	e.StackMergedPollInterval, e.StackMergedPollAttempts = 1, 3
 	f.GetPRFn = func(_ context.Context, _, _ string, n int64) (*forge.PR, error) {
 		return &forge.PR{
 			Number: n, Title: fmt.Sprintf("feat: pr %d", n), State: "open", Merged: f.fakeForge.merged[n],
-			HeadSHA: fmt.Sprintf("sha%d", n), BaseBranch: base[n],
+			HeadSHA: fmt.Sprintf("sha%d", n),
 		}, nil
 	}
-	f.SetPRBaseFn = func(_ context.Context, _, _ string, n int64, b string) error {
-		base[n] = b
+	f.SquashMergeFn = func(_ context.Context, _, _ string, n int64, _ string) (string, error) {
+		return "", &forge.MergeRefusedError{Number: n, Status: 403, Message: syncStackRefusal}
+	}
+	f.SquashMergeStackFn = func(_ context.Context, _, _ string, top int64, head string) error {
+		if top != 30 || head != "sha30" {
+			return fmt.Errorf("stack merge of #%d at %s", top, head)
+		}
+		if f.refuse[top] != nil {
+			return nil // accepted; the async result reports the failure
+		}
+		for _, n := range []int64{28, 29, 30} {
+			f.fakeForge.merged[n] = true
+			f.merged = append(f.merged, n)
+			f.target = fmt.Sprintf("s(%s,#%d)", f.target, n)
+		}
 		return nil
 	}
-	squash := f.SquashMergeFn
-	f.SquashMergeFn = func(ctx context.Context, o, r string, n int64, head string) (string, error) {
-		if base[n] != "main" {
-			return "", &forge.MergeRefusedError{Number: n, Status: 405, Message: "base is " + base[n]}
+	f.LastMergeResultFn = func(context.Context, string, string, int64) (*forge.MergeResult, error) {
+		if err := f.refuse[30]; err != nil {
+			return &forge.MergeResult{Status: forge.MergeFailed, Message: err.Error()}, nil
 		}
-		return squash(ctx, o, r, n, head)
+		return &forge.MergeResult{Status: forge.MergeMerged}, nil
 	}
 	return e, f, builds, ctx
 }
 
-func callAt(f *squashFake, method string, n int64) int {
-	return callIndex(f.fakeForge, func(c forge.MockCall) bool { return c.Method == method && c.Args[2] == n })
-}
-
-// Production, GAIA batch 40: a stack landed by fast-forward, so master got the
-// members' raw commits and a merge commit, and every member above the bottom
-// showed closed, not merged.
-func TestSquashEach_StackLandsBottomUpAsSquashMerges(t *testing.T) {
+// GitHub's stack merge with squash gives one commit per member and marks every
+// member merged (seen live on #2312-#2319); the batch tests that same replay.
+func TestSquashEach_StackLandsAsOneAsyncSquashMerge(t *testing.T) {
 	e, f, builds, ctx := stackSquashSetup(t)
 
 	b, err := e.FormAndBuild(ctx, "main")
@@ -60,24 +71,21 @@ func TestSquashEach_StackLandsBottomUpAsSquashMerges(t *testing.T) {
 		t.Fatalf("stack not built by the linear replay: %d builds", len(*builds))
 	}
 	picks := (*builds)[0]
-	if !slices.Equal(pickNumbers(picks), []int64{28, 29, 30}) || picks[0].Since != "" || picks[1].Since != "sha28" ||
-		picks[2].Since != "sha29" || picks[1].Title != "feat: pr 29" {
+	if !slices.Equal(pickNumbers(picks), []int64{28, 29, 30}) || picks[1].Since != "sha28" || picks[2].Since != "sha29" {
 		t.Fatalf("stack picks = %+v, want one per member, each from the member below", picks)
 	}
 	if err := e.HandlePass(ctx, b); err != nil {
 		t.Fatal(err)
 	}
 
+	if n := len(f.CallsTo("SquashMergeStack")); n != 1 {
+		t.Fatalf("async stack merges = %d, want one", n)
+	}
+	if n := len(f.CallsTo("SquashMerge")) + len(f.CallsTo("FastForward")) + len(f.CallsTo("MergePR")); n != 0 {
+		t.Fatalf("sync merge, fast-forward or plain stack merge used %d times", n)
+	}
 	if !slices.Equal(f.merged, []int64{28, 29, 30}) {
-		t.Fatalf("squash merges = %v, want bottom-up", f.merged)
-	}
-	for _, n := range []int64{29, 30} {
-		if rt, prev := callAt(f, "SetPRBase", n), callAt(f, "SquashMerge", n-1); rt < prev || rt > callAt(f, "SquashMerge", n) {
-			t.Fatalf("#%d retargeted at call %d, the merge below at %d", n, rt, prev)
-		}
-	}
-	if n := len(f.CallsTo("MergePR")) + len(f.CallsTo("FastForward")); n != 0 {
-		t.Fatalf("stack merge or fast-forward used %d times in squash-each mode", n)
+		t.Fatalf("merged = %v", f.merged)
 	}
 	if n := len(f.CallsTo("Comment")); n != 0 {
 		t.Fatalf("Comment called %d times: the tree check failed or something was ejected", n)
@@ -87,30 +95,56 @@ func TestSquashEach_StackLandsBottomUpAsSquashMerges(t *testing.T) {
 	}
 }
 
-func TestSquashEach_StackStopsAtARefusedMember(t *testing.T) {
+// A stack the forge will not merge is ejected with its message, and never
+// fast-forwarded: that would land it as raw commits with the members closed.
+func TestSquashEach_FailedStackMergeEjectsWithoutAFallback(t *testing.T) {
 	e, f, _, ctx := stackSquashSetup(t)
-	f.refuse[29] = &forge.MergeRefusedError{Number: 29, Status: 405, Message: "A conversation must be resolved before this pull request can be merged."}
-	before := dequeued(t, metrics.ReasonMergeRefused)
+	f.refuse[30] = fmt.Errorf("Repository rule violations found: A conversation must be resolved")
+	before := dequeued(t, metrics.ReasonNotLanded)
 
 	b, _ := e.FormAndBuild(ctx, "main")
 	if err := e.HandlePass(ctx, b); err != nil {
 		t.Fatal(err)
 	}
 
-	if !slices.Equal(f.merged, []int64{28}) {
-		t.Fatalf("squash merges = %v, want only the member below the refusal", f.merged)
+	if len(f.merged) != 0 || f.target != "main0" {
+		t.Fatalf("merged %v, target %q: something landed", f.merged, f.target)
 	}
-	if callAt(f, "SetPRBase", 30) >= 0 || callAt(f, "SquashMerge", 30) >= 0 {
-		t.Fatal("the member above the refusal was touched")
+	if n := len(f.CallsTo("FastForward")) + len(f.CallsTo("SquashMerge")); n != 0 {
+		t.Fatalf("fell back to another landing %d times", n)
 	}
 	cs := commentsTo(f.fakeForge, 30)
-	if len(cs) != 1 || !strings.Contains(cs[0], "A conversation must be resolved") || !strings.Contains(cs[0], "#29") || !strings.Contains(cs[0], "#28") {
+	if len(cs) != 1 || !strings.Contains(cs[0], "A conversation must be resolved") {
 		t.Fatalf("comments on #30 = %q", cs)
 	}
 	if b.State != pg.BatchStateDone {
 		t.Fatalf("batch = %+v", b)
 	}
-	if got := dequeued(t, metrics.ReasonMergeRefused) - before; got != 1 {
-		t.Fatalf("merge_refused = %v, want 1", got)
+	if got := dequeued(t, metrics.ReasonNotLanded) - before; got != 1 {
+		t.Fatalf("not_landed = %v, want 1", got)
+	}
+}
+
+// Something else changed main while the stack merged: every member is told.
+func TestSquashEach_StackTreeMismatchIsReported(t *testing.T) {
+	e, f, _, ctx := stackSquashSetup(t)
+	merge := f.SquashMergeStackFn
+	f.SquashMergeStackFn = func(ctx context.Context, o, r string, top int64, head string) error {
+		f.target = fmt.Sprintf("p(%s,push)", f.target)
+		return merge(ctx, o, r, top, head)
+	}
+	before := mismatches(t)
+
+	b, _ := e.FormAndBuild(ctx, "main")
+	if err := e.HandlePass(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []int64{28, 29, 30} {
+		if cs := commentsTo(f.fakeForge, n); len(cs) != 1 || !strings.Contains(cs[0], "differs from the tested") {
+			t.Fatalf("comments on #%d = %q", n, cs)
+		}
+	}
+	if got := mismatches(t) - before; got != 1 {
+		t.Fatalf("tree mismatches = %v, want 1", got)
 	}
 }

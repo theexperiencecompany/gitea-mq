@@ -206,11 +206,13 @@ tested batch commit's tree.
   every PR in the batch gets a comment and
   `gitea_mq_land_tree_mismatches_total` counts it.
 - A stack is tested on the same replay, one commit per member (each from
-  the member below's head), and lands bottom-up: each member is retargeted
-  onto the target (`PATCH /pulls/{n}` base) and squash-merged pinned to its
-  tested head, so every member shows as merged with one commit. A refused
-  member stops the landing with GitHub's message: members below it stay
-  merged, none above it lands. The same tree check follows. With
+  the member below's head), and lands through GitHub's asynchronous stack
+  merge with squash (`PUT /pulls/{top}/merge-async`, as `gh stack merge`
+  does; the classic merge endpoint refuses stacked PRs), pinned to the
+  tested top head. GitHub lands one squash commit per member and marks every
+  member merged; gitea-mq waits for the result and every member's merged
+  state, then runs the same tree check. A stack GitHub will not merge is
+  removed with GitHub's message and never fast-forwarded. With
   `fast-forward` landing, stacks keep GitHub's stack merge and its fallback.
 
 On the merge-API build (without linear history), GitHub's 409 counts as a

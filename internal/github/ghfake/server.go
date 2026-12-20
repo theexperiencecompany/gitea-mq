@@ -125,8 +125,10 @@ type Repo struct {
 	CancelledRuns    []int64
 	ActionsForbidden bool
 
-	// BaseRefusal makes PATCH /pulls/{n} with a base answer 422 with it.
-	BaseRefusal string
+	// StackedPRs[n] makes PUT /pulls/{n}/merge refuse like GitHub does for a
+	// stacked PR; AsyncMergeBodies records each merge-async request body.
+	StackedPRs       map[int64]bool
+	AsyncMergeBodies []map[string]string
 
 	// SquashMerges records PUT /pulls/{n}/merge requests; SquashRefusal[n]
 	// answers one with an error instead. Trees maps commits to their tree
@@ -583,7 +585,6 @@ func (s *Server) hEditPR(w http.ResponseWriter, r *http.Request) {
 	n, _ := strconv.ParseInt(r.PathValue("n"), 10, 64)
 	var body struct {
 		State string `json:"state"`
-		Base  string `json:"base"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	s.mu.Lock()
@@ -592,14 +593,6 @@ func (s *Server) hEditPR(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 		http.NotFound(w, r)
 		return
-	}
-	if body.Base != "" && rp.BaseRefusal != "" {
-		s.mu.Unlock()
-		writeJSON(w, 422, map[string]any{"message": rp.BaseRefusal})
-		return
-	}
-	if body.Base != "" {
-		p.BaseRef = body.Base
 	}
 	if body.State != "" {
 		p.State = body.State
@@ -967,8 +960,11 @@ func (s *Server) hMergeAsync(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	n, _ := strconv.ParseInt(r.PathValue("n"), 10, 64)
+	var body map[string]string
+	_ = json.NewDecoder(r.Body).Decode(&body)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	rp.AsyncMergeBodies = append(rp.AsyncMergeBodies, body)
 	if rp.AsyncMergeConflict {
 		writeJSON(w, 409, map[string]any{"status": "pending", "details": map[string]any{
 			"message": "a merge request already exists", "uuid": "uuid-in-flight",
@@ -1006,6 +1002,10 @@ func (s *Server) hMergePR(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rp.SquashMerges = append(rp.SquashMerges, SquashRequest{Number: n, Method: body.MergeMethod, SHA: body.SHA})
+	if rp.StackedPRs[n] {
+		writeJSON(w, 403, map[string]any{"message": "Merging stacked PRs via this endpoint is not supported. Use the asynchronous merge endpoint instead."})
+		return
+	}
 	if ref, ok := rp.SquashRefusal[n]; ok {
 		writeJSON(w, ref.Status, map[string]any{"message": ref.Message})
 		return

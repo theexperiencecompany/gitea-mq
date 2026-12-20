@@ -32,7 +32,6 @@ var (
 	_ forge.SquashLander       = (*githubForge)(nil)
 	_ forge.RunCanceller       = (*githubForge)(nil)
 	_ forge.FailureReporter    = (*githubForge)(nil)
-	_ forge.Retargeter         = (*githubForge)(nil)
 )
 
 type githubForge struct {
@@ -396,26 +395,6 @@ func (f *githubForge) FailedChecks(ctx context.Context, owner, name, sha string)
 	}
 	slices.SortFunc(out, func(a, b forge.FailedCheck) int { return strings.Compare(a.Name, b.Name) })
 	return out, nil
-}
-
-// SetPRBase changes the PR's base branch, e.g. a stack member onto the target
-// once the member below merged. GitHub's refusal (422, e.g. no commits left
-// against the new base) comes back as *forge.MergeRefusedError.
-func (f *githubForge) SetPRBase(ctx context.Context, owner, name string, number int64, base string) error {
-	c, err := f.app.ClientForRepo(owner, name)
-	if err != nil {
-		return err
-	}
-	_, resp, err := c.PullRequests.Edit(ctx, owner, name, int(number),
-		&gh.PullRequest{Base: &gh.PullRequestBranch{Ref: gh.Ptr(base)}})
-	if err == nil {
-		return nil
-	}
-	var ghErr *gh.ErrorResponse
-	if resp != nil && errors.As(err, &ghErr) && resp.StatusCode >= 400 && resp.StatusCode < 500 {
-		return &forge.MergeRefusedError{Number: number, Status: resp.StatusCode, Message: ghErr.Message}
-	}
-	return fmt.Errorf("retarget PR #%d onto %s: %w", number, base, err)
 }
 
 // CancelRuns cancels the unfinished GitHub Actions runs of sha on branch. The
@@ -884,51 +863,80 @@ func asyncMergeKey(owner, name string, number int64) string {
 	return fmt.Sprintf("%s/%s#%d", owner, name, number)
 }
 
-// MergePR uses the async merge API (atomic for stacks). GitHub evaluates
-// repository rules later in the background; the request's UUID is kept so
-// LastMergeResult can read the outcome. 409 means a merge request is already
-// in flight (its UUID is tracked instead); 404 falls back to the classic
-// endpoint.
+// MergePR uses the async merge API (atomic for stacks) with the repository's
+// default merge method. GitHub evaluates repository rules later in the
+// background; the request's UUID is kept so LastMergeResult can read the
+// outcome. 409 means a merge request is already in flight (its UUID is
+// tracked instead); 404 falls back to the classic endpoint.
 func (f *githubForge) MergePR(ctx context.Context, owner, name string, number int64) error {
+	status, err := f.mergeAsync(ctx, owner, name, number, map[string]string{"merge_action": "default"})
+	if status == http.StatusNotFound {
+		c, cerr := f.app.ClientForRepo(owner, name)
+		if cerr != nil {
+			return cerr
+		}
+		_, _, merr := c.PullRequests.Merge(ctx, owner, name, int(number), "", nil)
+		return merr
+	}
+	return err
+}
+
+// SquashMergeStack requests GitHub's stack merge of top and every unmerged
+// member below it, as gh stack merge does: merge-async on the top with squash,
+// which lands one squash commit per member and marks every member merged. It
+// is a direct merge (gitea-mq is the queue) pinned to the tested top head.
+// The classic merge endpoint refuses stacked PRs.
+func (f *githubForge) SquashMergeStack(ctx context.Context, owner, name string, top int64, headSHA string) error {
+	status, err := f.mergeAsync(ctx, owner, name, top, map[string]string{
+		"merge_method": "squash", "merge_action": "direct_merge", "sha": headSHA,
+	})
+	if status == http.StatusNotFound {
+		return fmt.Errorf("async stack merge of PR #%d is not available (HTTP 404)", top)
+	}
+	return err
+}
+
+// mergeAsync submits PUT /pulls/{n}/merge-async with body and keeps the
+// request's UUID (also from a 409 for one in flight). It returns the HTTP
+// status; a 404 is left to the caller.
+func (f *githubForge) mergeAsync(ctx context.Context, owner, name string, number int64, body map[string]string) (int, error) {
 	c, err := f.app.ClientForRepo(owner, name)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	body := map[string]string{"merge_action": "default"}
 	req, err := c.NewRequest(http.MethodPut, fmt.Sprintf("repos/%s/%s/pulls/%d/merge-async", owner, name, number), body)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	// go-github turns 202 and 409 into errors without their bodies, which
 	// carry the UUID, so the response is read here.
 	resp, err := c.Client().Do(req)
 	if err != nil {
-		return fmt.Errorf("async merge PR #%d: %w", number, err)
+		return 0, fmt.Errorf("async merge PR #%d: %w", number, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	raw, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return fmt.Errorf("async merge PR #%d: read response: %w", number, err)
+		return resp.StatusCode, fmt.Errorf("async merge PR #%d: read response: %w", number, err)
 	}
 	switch resp.StatusCode {
 	case http.StatusOK, http.StatusAccepted, http.StatusConflict:
 	case http.StatusNotFound:
-		_, _, merr := c.PullRequests.Merge(ctx, owner, name, int(number), "", nil)
-		return merr
+		return resp.StatusCode, nil
 	default:
-		return fmt.Errorf("async merge PR #%d: HTTP %d: %s", number, resp.StatusCode, strings.TrimSpace(string(raw)))
+		return resp.StatusCode, fmt.Errorf("async merge PR #%d: HTTP %d: %s", number, resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 	var result asyncMergeResult
 	if err := json.Unmarshal(raw, &result); err != nil {
-		return fmt.Errorf("async merge PR #%d: decode HTTP %d body: %w", number, resp.StatusCode, err)
+		return resp.StatusCode, fmt.Errorf("async merge PR #%d: decode HTTP %d body: %w", number, resp.StatusCode, err)
 	}
 	if result.Details.UUID != "" {
 		f.asyncMerges.Store(asyncMergeKey(owner, name, number), result.Details.UUID)
 	}
 	if resp.StatusCode != http.StatusConflict && result.Status == forge.MergeFailed {
-		return fmt.Errorf("async merge PR #%d failed: %s", number, result.Details.Message)
+		return resp.StatusCode, fmt.Errorf("async merge PR #%d failed: %s", number, result.Details.Message)
 	}
-	return nil
+	return resp.StatusCode, nil
 }
 
 // LastMergeResult reads GET merge-async/{uuid} for the last merge MergePR

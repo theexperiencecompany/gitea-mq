@@ -2,6 +2,7 @@ package batch_test
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"testing"
 
@@ -20,8 +21,21 @@ func hostageSetup(t *testing.T) (*batch.Engine, *squashFake, *queue.Service, con
 	svc := e.Queue
 	e.BatchMax, e.Parallel = 3, 2
 	stackFor(f.fakeForge, 62)
+	e.StackMergedPollInterval, e.StackMergedPollAttempts = 1, 3
 	f.GetRequiredChecksFn = func(context.Context, string, string, string) ([]string, error) {
 		return []string{"ci"}, nil
+	}
+	// GitHub's async stack merge: one squash commit per member, bottom-up.
+	f.SquashMergeStackFn = func(context.Context, string, string, int64, string) error {
+		for _, n := range []int64{60, 61, 62} {
+			f.fakeForge.merged[n] = true
+			f.merged = append(f.merged, n)
+			f.target = fmt.Sprintf("s(%s,#%d)", f.target, n)
+		}
+		return nil
+	}
+	f.LastMergeResultFn = func(context.Context, string, string, int64) (*forge.MergeResult, error) {
+		return &forge.MergeResult{Status: forge.MergeMerged}, nil
 	}
 	return e, f, svc, ctx
 }

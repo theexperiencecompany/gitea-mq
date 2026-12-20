@@ -605,24 +605,30 @@ func TestForge_FailedChecks(t *testing.T) {
 	}
 }
 
-func TestForge_SetPRBase(t *testing.T) {
+// The request gh stack merge makes, pinned to the tested head; the classic
+// endpoint refuses stacked PRs with this exact message (live, GAIA batch 49).
+func TestForge_SquashMergeStack(t *testing.T) {
 	srv, f := newTestForge(t)
+	repo := srv.Repo("org", "app")
 	srv.AddPR("org", "app", ghfake.PR{Number: 2, HeadSHA: "sha2", BaseRef: "b1"})
-	rt, ok := f.(forge.Retargeter)
-	if !ok {
-		t.Fatal("github forge cannot retarget PRs")
+	repo.StackedPRs = map[int64]bool{2: true}
+	sl := f.(forge.SquashLander)
+	ctx := context.Background()
+
+	_, err := sl.SquashMerge(ctx, "org", "app", 2, "sha2")
+	var refused *forge.MergeRefusedError
+	if !errors.As(err, &refused) || refused.Status != 403 || !strings.Contains(refused.Message, "asynchronous merge endpoint") {
+		t.Fatalf("sync merge of a stacked PR: %v", err)
 	}
-	if err := rt.SetPRBase(context.Background(), "org", "app", 2, "main"); err != nil {
+	if err := sl.SquashMergeStack(ctx, "org", "app", 2, "sha2"); err != nil {
 		t.Fatal(err)
 	}
-	if got := srv.Repo("org", "app").PRs[2].BaseRef; got != "main" {
-		t.Fatalf("base = %q, want main", got)
+	if got := repo.AsyncMergeBodies; len(got) != 1 || got[0]["merge_method"] != "squash" ||
+		got[0]["merge_action"] != "direct_merge" || got[0]["sha"] != "sha2" {
+		t.Fatalf("merge-async bodies = %v", got)
 	}
-	srv.Repo("org", "app").BaseRefusal = "There are no new commits between base branch 'main' and head branch 'b2'"
-	err := rt.SetPRBase(context.Background(), "org", "app", 2, "main")
-	var refused *forge.MergeRefusedError
-	if !errors.As(err, &refused) || refused.Number != 2 || !strings.Contains(refused.Message, "no new commits") {
-		t.Fatalf("err = %v, want a refusal quoting GitHub", err)
+	if res, err := f.(forge.MergeResulter).LastMergeResult(ctx, "org", "app", 2); err != nil || res == nil {
+		t.Fatalf("result of the stack merge not readable: %+v, %v", res, err)
 	}
 }
 

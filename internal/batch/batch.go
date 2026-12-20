@@ -1062,13 +1062,24 @@ func (e *Engine) landStack(ctx context.Context, b *pg.Batch, ent *pg.QueueEntry)
 		b.CurrentIds = nil
 		return e.next(ctx, b)
 	}
+	// In squash-each mode the build replays each member, so no head is in it;
+	// the tree check after the merge proves what landed instead.
+	var testedTree string
 	if e.SquashEach {
-		// Each merge is pinned to the head the replay used.
-		return e.landStackSquashEach(ctx, b, ent, members)
+		sl, ok := e.Forge.(forge.SquashLander)
+		if !ok {
+			return fmt.Errorf("%w (%s)", ErrNoSquashLander, e.Forge.Kind())
+		}
+		if testedTree, err = sl.CommitTree(ctx, e.Owner, e.Repo, b.BranchSha.String); err != nil {
+			return err
+		}
 	}
 	// The stack merge lands each member's current head, which must be what
 	// was tested: a member pushed without a restack is not in the build.
 	for _, m := range members {
+		if e.SquashEach {
+			break
+		}
 		in, err := e.Forge.IsUpToDate(ctx, e.Owner, e.Repo, m.HeadSHA, b.BranchSha.String)
 		if err != nil {
 			return fmt.Errorf("check #%d is in the tested commit: %w", m.Number, err)
@@ -1097,7 +1108,7 @@ func (e *Engine) landStack(ctx context.Context, b *pg.Batch, ent *pg.QueueEntry)
 	// Lower members were never queued, so only the top has mirrored checks.
 	merge.SkipPendingMirroredChecks(ctx, e.Forge, e.Owner, e.Repo, ent.PrHeadSha)
 
-	if err := e.Forge.MergePR(ctx, e.Owner, e.Repo, ent.PrNumber); err != nil {
+	if err := e.mergeStack(ctx, ent); err != nil {
 		setAll(forge.MQStatus{State: pg.CheckStateError, Description: "Stack merge failed"})
 		e.eject(ctx, b, ent, metrics.ReasonError, pg.CheckStateError, "Stack merge failed",
 			fmt.Sprintf("❌ Removed from merge queue: the forge refused to merge the stack.\n\n```\n%v\n```\n\n"+
@@ -1116,8 +1127,10 @@ func (e *Engine) landStack(ctx context.Context, b *pg.Batch, ent *pg.QueueEntry)
 		slog.Error("batch stack merge not verified", "batch", b.ID, "pr", ent.PrNumber,
 			"open", stackNumbers(w.open), "waited", w.waited, "merge_result", w.result)
 		// Only a definite failure with nothing merged may land another way;
-		// a pending merge could still run and land every member twice.
-		if w.result != nil && w.result.Status == forge.MergeFailed && len(w.open) == len(members) {
+		// a pending merge could still run and land every member twice. In
+		// squash-each mode there is no other way: a fast-forward would land
+		// raw commits and leave the members closed.
+		if !e.SquashEach && w.result != nil && w.result.Status == forge.MergeFailed && len(w.open) == len(members) {
 			return e.landStackByFastForward(ctx, b, ent, members, setAll, w.result.Message)
 		}
 		setAll(forge.MQStatus{State: pg.CheckStateError, Description: "Stack merge did not complete"})
@@ -1134,9 +1147,27 @@ func (e *Engine) landStack(ctx context.Context, b *pg.Batch, ent *pg.QueueEntry)
 		return err
 	}
 	slog.Info("batch landed", "batch", b.ID, "sha", b.BranchSha.String, "prs", 1, "via", "stack merge",
-		"pr", ent.PrNumber, "members", stackNumbers(members))
+		"pr", ent.PrNumber, "members", stackNumbers(members), "squash", e.SquashEach)
 	metrics.Dequeued(e.Forge.Kind(), e.Owner, e.Repo, ent, metrics.ReasonMerged)
+	if e.SquashEach {
+		if err := e.verifyLandedTree(ctx, b, testedTree, stackNumbers(members)); err != nil {
+			return err
+		}
+	}
 	return e.finish(ctx, b, build)
+}
+
+// mergeStack requests the forge's stack merge of ent's stack: in squash-each
+// mode one squash commit per member, pinned to the tested top head.
+func (e *Engine) mergeStack(ctx context.Context, ent *pg.QueueEntry) error {
+	if !e.SquashEach {
+		return e.Forge.MergePR(ctx, e.Owner, e.Repo, ent.PrNumber)
+	}
+	sl, ok := e.Forge.(forge.SquashLander)
+	if !ok {
+		return fmt.Errorf("%w (%s)", ErrNoSquashLander, e.Forge.Kind())
+	}
+	return sl.SquashMergeStack(ctx, e.Owner, e.Repo, ent.PrNumber, ent.PrHeadSha)
 }
 
 // stackWait is how a stack merge ended: the members still open, how long
