@@ -14,6 +14,7 @@ import (
 	"github.com/Mic92/gitea-mq/internal/batch"
 	"github.com/Mic92/gitea-mq/internal/forge"
 	"github.com/Mic92/gitea-mq/internal/monitor"
+	"github.com/Mic92/gitea-mq/internal/poller"
 	"github.com/Mic92/gitea-mq/internal/queue"
 	"github.com/Mic92/gitea-mq/internal/store/pg"
 )
@@ -162,6 +163,8 @@ type PRDetailData struct {
 	BatchID         int64
 	BatchBucket     string
 	BatchPRs        []int64
+	HoldReason      string
+	HeldSince       time.Time
 	RefreshInterval int // seconds
 }
 
@@ -180,6 +183,7 @@ type Deps struct {
 	FallbackChecks  []string // from GITEA_MQ_REQUIRED_CHECKS
 	RefreshInterval int      // seconds
 	BasePath        string
+	Holds           *poller.HoldBoard // why labelled PRs are not queued; optional
 }
 
 // NewMux creates an http.ServeMux with the dashboard routes registered.
@@ -402,8 +406,11 @@ func servePRDetail(w http.ResponseWriter, r *http.Request, deps *Deps, ref forge
 	}
 
 	if entry == nil {
-		// PR not in queue — render friendly page.
+		// PR not in queue — render friendly page, with why it is held if it is.
 		data.InQueue = false
+		if h, ok := deps.Holds.Get(ref.String(), prNumber); ok {
+			data.HoldReason, data.HeldSince = h.Reason, h.Since
+		}
 		renderHTML(w, "pr.html", data)
 		return
 	}

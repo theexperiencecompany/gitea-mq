@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/Mic92/gitea-mq/internal/batch"
@@ -80,6 +81,10 @@ type Deps struct {
 	hintedSHAs map[string]bool
 	// blockedStatus: head SHA -> last "blocked"/"draft" description posted.
 	blockedStatus map[string]string
+	// Holds, when set, shows each held PR's reason on the dashboard;
+	// heldThisPoll collects them during a poll.
+	Holds        *HoldBoard
+	heldThisPoll map[int64]string
 }
 
 func (d *Deps) now() time.Time {
@@ -162,19 +167,20 @@ func (deps *Deps) isPriority(pr *forge.PR) bool {
 
 // prCheckResult evaluates the PR's own head-commit checks against the
 // required checks. Reports CheckSuccess when no CI is configured at all.
-func prCheckResult(ctx context.Context, deps *Deps, pr *forge.PR, targetBranch string) (monitor.CheckResult, error) {
+// The failed checks it returns are named for the hold status.
+func prCheckResult(ctx context.Context, deps *Deps, pr *forge.PR, targetBranch string) (monitor.CheckResult, []string, error) {
 	requiredChecks, err := monitor.ResolveRequiredChecks(ctx, deps.Forge, deps.Owner, deps.Repo, targetBranch, deps.FallbackChecks)
 	if err != nil {
-		return monitor.CheckWaiting, fmt.Errorf("resolve required checks for PR #%d: %w", pr.Number, err)
+		return monitor.CheckWaiting, nil, fmt.Errorf("resolve required checks for PR #%d: %w", pr.Number, err)
 	}
 	return headCheckResult(ctx, deps, pr, requiredChecks)
 }
 
 // headCheckResult is prCheckResult with the required checks already resolved.
-func headCheckResult(ctx context.Context, deps *Deps, pr *forge.PR, requiredChecks []string) (monitor.CheckResult, error) {
+func headCheckResult(ctx context.Context, deps *Deps, pr *forge.PR, requiredChecks []string) (monitor.CheckResult, []string, error) {
 	checks, err := deps.Forge.GetCheckStates(ctx, deps.Owner, deps.Repo, pr.HeadSHA)
 	if err != nil {
-		return monitor.CheckWaiting, fmt.Errorf("get check states for PR #%d: %w", pr.Number, err)
+		return monitor.CheckWaiting, nil, fmt.Errorf("get check states for PR #%d: %w", pr.Number, err)
 	}
 
 	// gitea-mq/* mirrors are our own output, not external CI.
@@ -187,11 +193,11 @@ func headCheckResult(ctx context.Context, deps *Deps, pr *forge.PR, requiredChec
 	}
 
 	if len(requiredChecks) == 0 && len(externalStatuses) == 0 {
-		return monitor.CheckSuccess, nil
+		return monitor.CheckSuccess, nil, nil
 	}
 
 	res, _, _ := monitor.EvaluateChecks(externalStatuses, requiredChecks)
-	return res, nil
+	return res, monitor.FailedChecks(externalStatuses, requiredChecks), nil
 }
 
 // PollOnce runs a single reconcile cycle for one repository.
@@ -207,6 +213,11 @@ func PollOnce(ctx context.Context, deps *Deps) (*PollResult, error) {
 	for i := range openPRs {
 		openPRMap[openPRs[i].Number] = &openPRs[i]
 	}
+	deps.heldThisPoll = map[int64]string{}
+	defer func() {
+		deps.Holds.Replace(forge.RepoRef{Forge: deps.Forge.Kind(), Owner: deps.Owner, Name: deps.Repo}.String(),
+			deps.heldThisPoll, deps.now())
+	}()
 
 	enqueueAutoMergePRs(ctx, deps, result, openPRs)
 	enqueueLabeledPRs(ctx, deps, result, openPRs)
@@ -339,25 +350,35 @@ func enqueueAutoMergePRs(ctx context.Context, deps *Deps, result *PollResult, op
 			continue
 		}
 
-		enqueuePR(ctx, deps, result, pr, pr.BaseBranch, "automerge detection")
+		enqueuePR(ctx, deps, result, pr, pr.BaseBranch, "automerge detection", false)
 	}
 }
 
 const draftStatus = "Draft PR: mark it ready for review to enter the queue"
 
 // enqueuePR adds a PR to the queue for targetBranch once its own CI is green.
-func enqueuePR(ctx context.Context, deps *Deps, result *PollResult, pr *forge.PR, targetBranch, source string) {
+// sayWhy posts why a PR that is not green yet is held (labelled PRs, whose
+// owner otherwise sees no sign of the queue).
+func enqueuePR(ctx context.Context, deps *Deps, result *PollResult, pr *forge.PR, targetBranch, source string, sayWhy bool) {
 	if pr.Draft {
 		markWaiting(ctx, deps, pr.Number, pr.HeadSHA, draftStatus)
 		return
 	}
 
-	res, err := prCheckResult(ctx, deps, pr, targetBranch)
+	res, failed, err := prCheckResult(ctx, deps, pr, targetBranch)
 	if err != nil {
 		result.Errors = append(result.Errors, fmt.Errorf("check CI status for PR #%d: %w", pr.Number, err))
 		return
 	}
-	if res != monitor.CheckSuccess {
+	switch {
+	case res == monitor.CheckSuccess:
+	case !sayWhy:
+		return
+	case res == monitor.CheckFailure:
+		markWaiting(ctx, deps, pr.Number, pr.HeadSHA, checksFailedStatus(failed))
+		return
+	default:
+		markWaiting(ctx, deps, pr.Number, pr.HeadSHA, "Waiting for this PR's checks")
 		return
 	}
 
@@ -446,7 +467,7 @@ func enqueueLabeledPRs(ctx context.Context, deps *Deps, result *PollResult, open
 		if !stackMembersGreen(ctx, deps, result, pr, stack, target, openPRs) {
 			continue
 		}
-		enqueuePR(ctx, deps, result, pr, target, "merge label")
+		enqueuePR(ctx, deps, result, pr, target, "merge label", true)
 	}
 }
 
@@ -532,7 +553,7 @@ func stackMembersGreen(ctx context.Context, deps *Deps, result *PollResult, pr *
 		if !ok {
 			continue
 		}
-		res, err := headCheckResult(ctx, deps, member, requiredChecks)
+		res, _, err := headCheckResult(ctx, deps, member, requiredChecks)
 		if err != nil {
 			result.Errors = append(result.Errors, fmt.Errorf("check CI status for stack member #%d of PR #%d: %w", m.Number, pr.Number, err))
 			return false
@@ -541,9 +562,9 @@ func stackMembersGreen(ctx context.Context, deps *Deps, result *PollResult, pr *
 		case monitor.CheckSuccess:
 			continue
 		case monitor.CheckFailure:
-			markWaiting(ctx, deps, pr.Number, pr.HeadSHA, fmt.Sprintf("Stack member #%d CI failed", m.Number))
+			markWaiting(ctx, deps, pr.Number, pr.HeadSHA, fmt.Sprintf("Not queued: stack member #%d's checks failed", m.Number))
 		default:
-			markWaiting(ctx, deps, pr.Number, pr.HeadSHA, fmt.Sprintf("Waiting for stack member #%d CI", m.Number))
+			markWaiting(ctx, deps, pr.Number, pr.HeadSHA, fmt.Sprintf("Not queued: stack member #%d's checks are running", m.Number))
 		}
 		return false
 	}
@@ -743,7 +764,7 @@ func handleSuccessTimeout(ctx context.Context, deps *Deps, result *PollResult, e
 	}
 
 	if pr != nil && !timedOut(deps.now(), entry.CompletedAt, deps.CheckTimeout) {
-		res, err := prCheckResult(ctx, deps, pr, pr.BaseBranch)
+		res, _, err := prCheckResult(ctx, deps, pr, pr.BaseBranch)
 		if err != nil {
 			slog.Warn("success timeout: could not evaluate PR checks", "pr", entry.PrNumber, "error", err)
 		} else if res == monitor.CheckWaiting {
@@ -990,6 +1011,21 @@ func Run(ctx context.Context, deps *Deps, interval, idleInterval time.Duration) 
 	}
 }
 
+// checksFailedStatus names a PR's failed checks, kept short enough for a
+// status description.
+func checksFailedStatus(failed []string) string {
+	const maxLen = 140
+	desc := "Not queued: this PR's checks failed"
+	if len(failed) == 0 {
+		return desc
+	}
+	names := strings.Join(failed, ", ")
+	if r := []rune(names); len(r) > maxLen {
+		names = string(r[:maxLen]) + "…"
+	}
+	return desc + " (" + names + ")"
+}
+
 // markBlocked posts the blocked status once per head SHA and description.
 func markBlocked(ctx context.Context, deps *Deps, number int64, sha string, blockers []forge.Dependency) {
 	markWaiting(ctx, deps, number, sha, forge.BlockedStatus(blockers, deps.Owner, deps.Repo))
@@ -997,6 +1033,9 @@ func markBlocked(ctx context.Context, deps *Deps, number int64, sha string, bloc
 
 // markWaiting posts a pending status once per head SHA and description.
 func markWaiting(ctx context.Context, deps *Deps, number int64, sha, desc string) {
+	if deps.heldThisPoll != nil {
+		deps.heldThisPoll[number] = desc
+	}
 	if deps.blockedStatus[sha] == desc {
 		return
 	}

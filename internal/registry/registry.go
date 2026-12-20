@@ -51,7 +51,9 @@ type Deps struct {
 	FailFastIgnore      []string
 	EjectHint           string
 	RequeueOnPush       bool
-	BisectMaxSteps      int
+	// Holds collects why labelled PRs are held, for the dashboard.
+	Holds          *poller.HoldBoard
+	BisectMaxSteps int
 }
 
 // RepoRegistry manages the set of active repos. Thread-safe for concurrent
@@ -182,6 +184,7 @@ func (r *RepoRegistry) Add(ctx context.Context, ref forge.RepoRef) error {
 	}
 
 	pollerDeps := &poller.Deps{
+		Holds:               r.deps.Holds,
 		Forge:               f,
 		Queue:               r.deps.Queue,
 		RepoID:              repo.ID,

@@ -264,3 +264,18 @@ func TestEvaluateChecks_GlobRequiredChecks(t *testing.T) {
 		t.Fatalf("expected CheckWaiting for unmatched glob, got %v", r)
 	}
 }
+
+func TestFailedChecks(t *testing.T) {
+	statuses := []pg.CheckStatus{
+		{Context: "quality-gate", State: pg.CheckStateFailure},
+		{Context: "Validate PR Title", State: pg.CheckStateSuccess},
+		{Context: "lint", State: pg.CheckStateError},
+		{Context: "SonarCloud", State: pg.CheckStateFailure},
+	}
+	if got := monitor.FailedChecks(statuses, []string{"quality-gate", "Validate PR Title", "lint"}); !slices.Equal(got, []string{"lint", "quality-gate"}) {
+		t.Fatalf("required failures = %v", got)
+	}
+	if got := monitor.FailedChecks(statuses, nil); !slices.Equal(got, []string{"SonarCloud", "lint", "quality-gate"}) {
+		t.Fatalf("failures without required checks = %v", got)
+	}
+}

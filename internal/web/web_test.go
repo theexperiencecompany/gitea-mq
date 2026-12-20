@@ -8,9 +8,11 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Mic92/gitea-mq/internal/forge"
 	"github.com/Mic92/gitea-mq/internal/gitea"
+	"github.com/Mic92/gitea-mq/internal/poller"
 	"github.com/Mic92/gitea-mq/internal/queue"
 	"github.com/Mic92/gitea-mq/internal/store/pg"
 	"github.com/Mic92/gitea-mq/internal/testutil"
@@ -322,5 +324,22 @@ func TestRepoHandler_ForgeRouting(t *testing.T) {
 		if tc.wantBody != "" && !strings.Contains(rec.Body.String(), tc.wantBody) {
 			t.Errorf("%s: body missing %q", tc.path, tc.wantBody)
 		}
+	}
+}
+
+// A labelled PR the queue holds says why on its dashboard page too.
+func TestPRDetailShowsWhyAPRIsHeld(t *testing.T) {
+	svc, _, _ := testutil.TestQueueService(t)
+	deps := newDeps(svc, giteaForges(&gitea.MockClient{}), giteaRef("org", "app"))
+	deps.Holds = poller.NewHoldBoard()
+	deps.Holds.Replace(giteaRef("org", "app").String(),
+		map[int64]string{44: "Not queued: this PR's checks failed (quality-gate)"}, time.Now())
+
+	body := getPage(t, deps, "/repo/org/app/pr/44")
+	if !strings.Contains(body, "Not queued: this PR&#39;s checks failed (quality-gate)") {
+		t.Fatalf("hold reason missing:\n%s", body)
+	}
+	if body := getPage(t, deps, "/repo/org/app/pr/45"); !strings.Contains(body, "is not in the merge queue") {
+		t.Fatalf("unheld PR page changed:\n%s", body)
 	}
 }

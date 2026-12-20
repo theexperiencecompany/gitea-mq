@@ -1,0 +1,131 @@
+package poller_test
+
+import (
+	"context"
+	"testing"
+
+	"github.com/Mic92/gitea-mq/internal/batch"
+	"github.com/Mic92/gitea-mq/internal/forge"
+	"github.com/Mic92/gitea-mq/internal/poller"
+	"github.com/Mic92/gitea-mq/internal/store/pg"
+)
+
+func mqStatuses(mock *forge.MockForge, sha string) []string {
+	var out []string
+	for _, c := range mock.CallsTo("SetMQStatus") {
+		if c.Args[2] == sha {
+			out = append(out, c.Args[3].(forge.MQStatus).Description)
+		}
+	}
+	return out
+}
+
+// Production, GAIA #2423: a labelled PR sat 30 minutes while its owner
+// thought it was being tested; the queue held it without a word.
+func TestHeldLabelledPRSaysWhy(t *testing.T) {
+	deps, mock, svc, ctx, repoID := setupLabelTest(t)
+	deps.Holds = poller.NewHoldBoard()
+	deps.Batch = &batch.Engine{Forge: mock, Queue: svc, Owner: "org", Repo: "app", RepoID: repoID}
+	mock.ListOpenPRsFn = func(context.Context, string, string) ([]forge.PR, error) {
+		return []forge.PR{{Number: 7, State: "open", HeadSHA: "h7", BaseBranch: "main", Labels: []string{"merge-queue"}}}, nil
+	}
+	mock.GetRequiredChecksFn = func(context.Context, string, string, string) ([]string, error) {
+		return []string{"quality-gate", "Validate PR Title"}, nil
+	}
+	checks := map[string]forge.Check{"Validate PR Title": {State: pg.CheckStateSuccess}}
+	mock.GetCheckStatesFn = func(_ context.Context, _, _, sha string) (map[string]forge.Check, error) {
+		if sha != "h7" {
+			return map[string]forge.Check{"quality-gate": {State: pg.CheckStatePending}}, nil
+		}
+		return checks, nil
+	}
+	mock.CreateMergeBranchFn = func(context.Context, string, string, string, string, string) (string, bool, error) {
+		return "m7", false, nil
+	}
+	poll := func() {
+		t.Helper()
+		if res, err := poller.PollOnce(ctx, deps); err != nil || len(res.Errors) > 0 {
+			t.Fatalf("PollOnce: %v %v", err, res.Errors)
+		}
+	}
+	key := forge.RepoRef{Forge: forge.KindGitea, Owner: "org", Name: "app"}.String()
+
+	poll()
+	poll()
+	if got := mqStatuses(mock, "h7"); len(got) != 1 || got[0] != "Waiting for this PR's checks" {
+		t.Fatalf("statuses = %q, want one waiting status", got)
+	}
+	if h, ok := deps.Holds.Get(key, 7); !ok || h.Reason != "Waiting for this PR's checks" {
+		t.Fatalf("dashboard hold = %+v, %v", h, ok)
+	}
+
+	checks["quality-gate"] = forge.Check{State: pg.CheckStateFailure}
+	poll()
+	poll()
+	want := "Not queued: this PR's checks failed (quality-gate)"
+	if got := mqStatuses(mock, "h7"); len(got) != 2 || got[1] != want {
+		t.Fatalf("statuses = %q, want the reason updated once", got)
+	}
+
+	checks["quality-gate"] = forge.Check{State: pg.CheckStateSuccess}
+	poll()
+	got := mqStatuses(mock, "h7")
+	if len(got) < 3 || got[2] != "Queued (position #1)" {
+		t.Fatalf("statuses = %q, want Queued to replace the hold", got)
+	}
+	if _, ok := deps.Holds.Get(key, 7); ok {
+		t.Fatal("dashboard still shows a hold for a queued PR")
+	}
+}
+
+func TestHeldStackSaysWhichMember(t *testing.T) {
+	deps, mock, _, ctx, _ := setupLabelTest(t)
+	deps.Holds = poller.NewHoldBoard()
+	mock.ListOpenPRsFn = func(context.Context, string, string) ([]forge.PR, error) {
+		return []forge.PR{
+			{Number: 1, State: "open", HeadBranch: "b1", HeadSHA: "sha1", BaseBranch: "main"},
+			{Number: 2, State: "open", HeadBranch: "b2", HeadSHA: "sha2", BaseBranch: "b1", Labels: []string{"merge-queue"}},
+		}, nil
+	}
+	mock.ResolveStackFn = func(context.Context, string, string, int64) (*forge.Stack, error) {
+		return &forge.Stack{BaseBranch: "main", PRs: []forge.StackPR{{Number: 1, HeadSHA: "sha1"}, {Number: 2, HeadSHA: "sha2"}}}, nil
+	}
+	mock.GetRequiredChecksFn = func(context.Context, string, string, string) ([]string, error) {
+		return []string{"ci"}, nil
+	}
+	member := pg.CheckStatePending
+	mock.GetCheckStatesFn = func(_ context.Context, _, _, sha string) (map[string]forge.Check, error) {
+		if sha == "sha1" {
+			return map[string]forge.Check{"ci": {State: member}}, nil
+		}
+		return map[string]forge.Check{"ci": {State: pg.CheckStateSuccess}}, nil
+	}
+	for _, step := range []struct {
+		state pg.CheckState
+		want  string
+	}{
+		{pg.CheckStatePending, "Not queued: stack member #1's checks are running"},
+		{pg.CheckStateFailure, "Not queued: stack member #1's checks failed"},
+	} {
+		member = step.state
+		for range 2 {
+			if _, err := poller.PollOnce(ctx, deps); err != nil {
+				t.Fatal(err)
+			}
+		}
+		got := mqStatuses(mock, "sha2")
+		if got[len(got)-1] != step.want || countOf(got, step.want) != 1 {
+			t.Fatalf("statuses = %q, want %q once", got, step.want)
+		}
+	}
+}
+
+func countOf(xs []string, x string) int {
+	n := 0
+	for _, v := range xs {
+		if v == x {
+			n++
+		}
+	}
+	return n
+}

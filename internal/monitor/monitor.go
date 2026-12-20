@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 	"time"
 
 	"github.com/gobwas/glob"
@@ -119,6 +120,35 @@ func EvaluateChecks(statuses []pg.CheckStatus, requiredChecks []string) (CheckRe
 // matchRequired returns the statuses a required check refers to. Gitea and
 // Forgejo allow glob patterns in branch protection status_check_contexts;
 // an exact name wins over glob interpretation.
+// FailedChecks names the checks that failed or errored, sorted: the required
+// ones (matched as EvaluateChecks matches them), or all when none are required.
+func FailedChecks(statuses []pg.CheckStatus, requiredChecks []string) []string {
+	failed := func(s pg.CheckStatus) bool {
+		return s.State == pg.CheckStateFailure || s.State == pg.CheckStateError
+	}
+	seen := map[string]bool{}
+	if len(requiredChecks) == 0 {
+		for _, s := range statuses {
+			if failed(s) {
+				seen[s.Context] = true
+			}
+		}
+	}
+	for _, req := range requiredChecks {
+		for _, s := range matchRequired(statuses, req) {
+			if failed(s) {
+				seen[s.Context] = true
+			}
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for name := range seen {
+		out = append(out, name)
+	}
+	slices.Sort(out)
+	return out
+}
+
 func matchRequired(statuses []pg.CheckStatus, required string) []pg.CheckStatus {
 	for _, s := range statuses {
 		if s.Context == required {

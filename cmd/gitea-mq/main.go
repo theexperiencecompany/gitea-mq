@@ -18,6 +18,7 @@ import (
 	"github.com/Mic92/gitea-mq/internal/gitea"
 	"github.com/Mic92/gitea-mq/internal/github"
 	"github.com/Mic92/gitea-mq/internal/metrics"
+	"github.com/Mic92/gitea-mq/internal/poller"
 	"github.com/Mic92/gitea-mq/internal/queue"
 	"github.com/Mic92/gitea-mq/internal/registry"
 	"github.com/Mic92/gitea-mq/internal/store/pg"
@@ -124,8 +125,11 @@ func run() error {
 		})
 	}
 
+	holds := poller.NewHoldBoard()
+
 	// Create the repo registry — central coordination for managed repos.
 	reg := registry.New(ctx, &registry.Deps{
+		Holds:               holds,
 		Forges:              forges,
 		Queue:               queueSvc,
 		WebhookSecret:       giteaWebhookSecret,
@@ -206,6 +210,7 @@ func run() error {
 		FallbackChecks:  cfg.RequiredChecks,
 		RefreshInterval: int(cfg.RefreshInterval.Seconds()),
 		BasePath:        cfg.BasePath,
+		Holds:           holds,
 	}
 	dashMux := web.NewMux(webDeps)
 	// Mount dashboard routes — the web mux handles /, /repo/, /static/.
