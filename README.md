@@ -5,6 +5,48 @@ Status: stable
 A merge queue for [Gitea](https://gitea.com) and GitHub. Serializes PR merges
 so your main branch stays green.
 
+## This fork (theexperiencecompany)
+
+`main` here is upstream `main` plus, one commit each (each offered upstream
+as its own PR): late join (`GITEA_MQ_BATCH_JOIN_WINDOW`), verified landings
+and the stack pre-check, reading GitHub's async merge result with the
+fast-forward fallback for a failed stack merge, the shared git cache, and
+linear batch history (`GITEA_MQ_BATCH_LINEAR`). Every push to `main` builds
+the multi-arch image `ghcr.io/theexperiencecompany/gitea-mq:<full commit sha>`
+(also `:main` and `:sha-<short>`) with `.github/workflows/docker-image.yml`.
+
+### Deploy (GAIA's queue on `rex-oracle`, `/opt/gitea-mq`)
+
+1. Once, before turning linear history on: give the `gaia-merge-queue` GitHub
+   App **Repository permissions → Workflows: Read and write** and accept the
+   new permission on the installation. Without it GitHub refuses the batch push
+   of any PR that touches `.github/workflows/` (that PR is then ejected with
+   `push_rejected`; the rest still land).
+2. In `.env` set `GITEA_MQ_BATCH_LINEAR=true` and keep
+   `GITEA_MQ_BATCH_JOIN_WINDOW=3m` (and `GITEA_MQ_BATCH_MAX=5`,
+   `GITEA_MQ_SKIP_QUEUE_IF_UP_TO_DATE=false`).
+3. In `docker-compose.yml` set
+   `image: ghcr.io/theexperiencecompany/gitea-mq:<sha>` (the package must be
+   public, or `docker login ghcr.io` with a token that has `read:packages`).
+4. `sudo docker compose pull gitea-mq && sudo docker compose up -d gitea-mq`,
+   then check the startup line shows `batch_linear=true` and watch the first
+   batch: one push of `gitea-mq/batch/<n>`, one CI run, master gains one
+   commit per PR.
+
+No database migration is involved; state stays in Postgres.
+
+### Rollback
+
+- Linear history only: set `GITEA_MQ_BATCH_LINEAR=false` and
+  `sudo docker compose up -d gitea-mq`.
+- Whole image: set `image:` back to the previous tag
+  (`ghcr.io/theexperiencecompany/gitea-mq:join-window-b0c639f7`, loaded on the
+  VM) and `sudo docker compose up -d gitea-mq`. A batch in flight is resumed
+  from Postgres by either version.
+
+Alert on `increase(gitea_mq_prs_dequeued_total{reason=~"not_landed|push_rejected"}[1h]) > 0`
+and on `increase(gitea_mq_batch_build_errors_total[30m]) > 3`.
+
 ## Workflow
 
 There are no bot commands. gitea-mq registers itself as a required status check
