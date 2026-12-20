@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/Mic92/gitea-mq/internal/store/pg"
 	"github.com/jackc/pgx/v5"
@@ -132,6 +133,34 @@ func (s *Service) GetBatch(ctx context.Context, id int64) (*pg.Batch, error) {
 		return nil, err
 	}
 	return &b, nil
+}
+
+// ReleaseFromBatch atomically gives entryIDs back to the queue from b: they
+// leave the batch's members and current members, their merge branch and check
+// results are cleared, and they are queued again at their old position.
+func (s *Service) ReleaseFromBatch(ctx context.Context, b *pg.Batch, entryIDs []int64) error {
+	if len(entryIDs) == 0 {
+		return nil
+	}
+	err := s.withTx(ctx, func(q *pg.Queries) error {
+		if err := q.RemoveBatchMembers(ctx, pg.RemoveBatchMembersParams{ID: b.ID, Ids: entryIDs}); err != nil {
+			return fmt.Errorf("remove batch members: %w", err)
+		}
+		if err := q.ClearCheckStatuses(ctx, entryIDs); err != nil {
+			return fmt.Errorf("clear check statuses: %w", err)
+		}
+		if err := q.ReleaseEntries(ctx, entryIDs); err != nil {
+			return fmt.Errorf("release entries: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	drop := func(id int64) bool { return slices.Contains(entryIDs, id) }
+	b.MemberIds = slices.DeleteFunc(b.MemberIds, drop)
+	b.CurrentIds = slices.DeleteFunc(b.CurrentIds, drop)
+	return nil
 }
 
 // ListLiveBatchesForBranch returns the live batches of a queue, oldest first.

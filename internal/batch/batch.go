@@ -564,13 +564,71 @@ func (e *Engine) deferStackTops(ctx context.Context, b *pg.Batch, entries []pg.Q
 	if cut == len(entries) {
 		return entries, nil
 	}
-	rest := ids(entries[cut:])
-	b.Pending = append(loadPending(b.Pending), rest).bytes()
+	// What follows the cut goes back to the queue, so a stack testing alone
+	// holds no other PR: it forms the next batch (or a follower on this one).
+	// Only the stack's own lower members wait on it, since they land with it.
+	var keep, release []int64
+	if first := cut == 1 && len(entries) > 1; first {
+		if top, err := e.isStackTop(ctx, &entries[0]); err != nil {
+			return nil, err
+		} else if top {
+			members, err := e.stackMembers(ctx, &entries[0])
+			if err != nil {
+				return nil, err
+			}
+			for _, ent := range entries[cut:] {
+				if slices.ContainsFunc(members, func(m forge.StackPR) bool { return m.Number == ent.PrNumber }) {
+					keep = append(keep, ent.ID)
+				} else {
+					release = append(release, ent.ID)
+				}
+			}
+		} else {
+			release = ids(entries[cut:])
+		}
+	} else {
+		release = ids(entries[cut:])
+	}
+	if err := e.Queue.ReleaseFromBatch(ctx, b, release); err != nil {
+		return nil, fmt.Errorf("release PRs behind a stack: %w", err)
+	}
+	if len(keep) > 0 {
+		b.Pending = append(loadPending(b.Pending), keep).bytes()
+		// Late check events for this build's SHA must not reach them.
+		logutil.WarnIfErr(e.Queue.ClearMergeBranch(ctx, keep), "clear merge branch failed", "batch", b.ID)
+	}
 	b.CurrentIds = ids(entries[:cut])
-	// Late check events for this build's SHA must not reach deferred entries.
-	logutil.WarnIfErr(e.Queue.ClearMergeBranch(ctx, rest), "clear merge branch failed", "batch", b.ID)
-	slog.Info("batch deferred stack tops", "batch", b.ID, "current", cut, "deferred", len(rest))
+	slog.Info("batch split at a stack", "batch", b.ID, "current", cut, "stack_members_waiting", len(keep), "released", len(release))
 	return entries[:cut], nil
+}
+
+// markStackLanded records a landed stack: the stack top and the stack's lower
+// members waiting in b's pending (the stack merged them too) leave the queue
+// as landed, and the next pending slice is popped.
+func (e *Engine) markStackLanded(ctx context.Context, b *pg.Batch, members []forge.StackPR) (bool, error) {
+	landed := b.CurrentIds
+	var waiting []int64
+	for _, s := range loadPending(b.Pending) {
+		waiting = append(waiting, s...)
+	}
+	entries, err := e.Queue.GetEntriesByIDs(ctx, waiting)
+	if err != nil {
+		return false, err
+	}
+	pending := loadPending(b.Pending)
+	for i := range entries {
+		ent := &entries[i]
+		if slices.ContainsFunc(members, func(m forge.StackPR) bool { return m.Number == ent.PrNumber }) {
+			pending = pending.drop(ent.ID)
+			landed = append(landed, ent.ID)
+			metrics.Dequeued(e.Forge.Kind(), e.Owner, e.Repo, ent, metrics.ReasonMerged)
+		}
+	}
+	b.Pending = pending.bytes()
+	b.LandedIds = append(b.LandedIds, landed...)
+	b.CurrentIds = nil
+	build := popNext(b)
+	return build, e.Queue.SaveBatch(ctx, b, slices.Concat(landed, b.EjectedIds)...)
 }
 
 type landedStatusHead struct {
@@ -979,6 +1037,12 @@ func (e *Engine) landStack(ctx context.Context, b *pg.Batch, ent *pg.QueueEntry)
 	if err != nil {
 		return fmt.Errorf("check target tip of %s: %w", b.TargetBranch, err)
 	}
+	if !up && b.BaseSha.Valid {
+		// Built on an earlier batch that landed as the forge's own commits.
+		if up, err = e.baseLanded(ctx, b); err != nil {
+			return err
+		}
+	}
 	if !up {
 		if e.retryMoved(ctx, b, "before the stack merge") {
 			return e.rebuild(ctx, b)
@@ -1065,11 +1129,8 @@ func (e *Engine) landStack(ctx context.Context, b *pg.Batch, ent *pg.QueueEntry)
 	b.FfRetries = 0
 	e.rememberLanded(ent.PrNumber, ent.PrHeadSha)
 
-	landed := b.CurrentIds
-	b.LandedIds = append(b.LandedIds, landed...)
-	b.CurrentIds = nil
-	build := popNext(b)
-	if err := e.Queue.SaveBatch(ctx, b, slices.Concat(landed, b.EjectedIds)...); err != nil {
+	build, err := e.markStackLanded(ctx, b, members)
+	if err != nil {
 		return err
 	}
 	slog.Info("batch landed", "batch", b.ID, "sha", b.BranchSha.String, "prs", 1, "via", "stack merge",
@@ -1180,11 +1241,8 @@ func (e *Engine) landStackByFastForward(ctx context.Context, b *pg.Batch, ent *p
 	}
 
 	b.FfRetries = 0
-	landed := b.CurrentIds
-	b.LandedIds = append(b.LandedIds, landed...)
-	b.CurrentIds = nil
-	build := popNext(b)
-	if err := e.Queue.SaveBatch(ctx, b, slices.Concat(landed, b.EjectedIds)...); err != nil {
+	build, err := e.markStackLanded(ctx, b, members)
+	if err != nil {
 		return err
 	}
 	slog.Warn("batch landed", "batch", b.ID, "sha", sha, "prs", 1, "via", "fast-forward after failed stack merge",

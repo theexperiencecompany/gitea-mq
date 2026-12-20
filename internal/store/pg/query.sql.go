@@ -677,6 +677,37 @@ func (q *Queries) QueueEntryStats(ctx context.Context) ([]QueueEntryStatsRow, er
 	return items, nil
 }
 
+const releaseEntries = `-- name: ReleaseEntries :exec
+UPDATE queue_entries
+SET state = 'queued', active_batch_id = NULL, merge_branch_name = NULL,
+    merge_branch_sha = NULL, testing_started_at = NULL
+WHERE id = ANY($1::bigint[])
+`
+
+func (q *Queries) ReleaseEntries(ctx context.Context, ids []int64) error {
+	_, err := q.db.Exec(ctx, releaseEntries, ids)
+	return err
+}
+
+const removeBatchMembers = `-- name: RemoveBatchMembers :exec
+UPDATE batches SET
+    member_ids = ARRAY(SELECT t.m FROM unnest(member_ids) WITH ORDINALITY AS t(m, i)
+                       WHERE t.m <> ALL($1::bigint[]) ORDER BY t.i),
+    current_ids = ARRAY(SELECT t.m FROM unnest(current_ids) WITH ORDINALITY AS t(m, i)
+                        WHERE t.m <> ALL($1::bigint[]) ORDER BY t.i)
+WHERE id = $2 AND state IN ('forming', 'testing')
+`
+
+type RemoveBatchMembersParams struct {
+	Ids []int64 `json:"ids"`
+	ID  int64   `json:"id"`
+}
+
+func (q *Queries) RemoveBatchMembers(ctx context.Context, arg RemoveBatchMembersParams) error {
+	_, err := q.db.Exec(ctx, removeBatchMembers, arg.Ids, arg.ID)
+	return err
+}
+
 const saveBatch = `-- name: SaveBatch :one
 UPDATE batches SET
     state = $2,

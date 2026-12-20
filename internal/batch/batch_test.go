@@ -686,12 +686,13 @@ func TestFormAndBuild_StackEntryIsNotBatched(t *testing.T) {
 	if len(b.CurrentIds) != 1 || b.CurrentIds[0] != ent10.ID {
 		t.Fatalf("first batch current = %v, want only #10", b.CurrentIds)
 	}
+	// #20 and #30 went back to the queue, so each forms the next batch.
 	if err := e.HandlePass(ctx, b); err != nil {
 		t.Fatal(err)
 	}
 	ent20, _ := svc.GetEntry(ctx, e.RepoID, 20)
-	if b.State != pg.BatchStateTesting || len(b.CurrentIds) != 1 || b.CurrentIds[0] != ent20.ID {
-		t.Fatalf("after #10: %+v", b)
+	if b, err = e.FormAndBuild(ctx, "main"); err != nil || b == nil || len(b.CurrentIds) != 1 || b.CurrentIds[0] != ent20.ID {
+		t.Fatalf("after #10: %+v, %v", b, err)
 	}
 	if n := len(f.CallsTo("MergePR")); n != 0 {
 		t.Fatalf("MergePR called before the stack's turn")
@@ -700,8 +701,8 @@ func TestFormAndBuild_StackEntryIsNotBatched(t *testing.T) {
 		t.Fatal(err)
 	}
 	ent30, _ := svc.GetEntry(ctx, e.RepoID, 30)
-	if len(b.CurrentIds) != 1 || b.CurrentIds[0] != ent30.ID {
-		t.Fatalf("after stack: %+v", b)
+	if b, err = e.FormAndBuild(ctx, "main"); err != nil || b == nil || len(b.CurrentIds) != 1 || b.CurrentIds[0] != ent30.ID {
+		t.Fatalf("after stack: %+v, %v", b, err)
 	}
 	if err := e.HandlePass(ctx, b); err != nil {
 		t.Fatal(err)
@@ -719,8 +720,10 @@ func TestFormAndBuild_StackEntryIsNotBatched(t *testing.T) {
 	if got := strings.Join(seq, ","); got != "ff,merge#20,ff" {
 		t.Fatalf("landing order = %s", got)
 	}
-	if b.State != pg.BatchStateDone || len(b.LandedIds) != 3 {
-		t.Fatalf("batch = %+v", b)
+	for _, n := range []int64{10, 20, 30} {
+		if ent, _ := svc.GetEntry(ctx, e.RepoID, n); ent != nil {
+			t.Fatalf("PR #%d still queued: %+v", n, ent)
+		}
 	}
 }
 

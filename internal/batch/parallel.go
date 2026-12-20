@@ -64,12 +64,16 @@ func (e *Engine) awaitsPredecessor(ctx context.Context, b *pg.Batch) (bool, erro
 	return p != nil, err
 }
 
-// canFollow reports whether a new batch may be built on last: it is testing,
-// it is not a stack (which lands through the forge, not as tested), and the
-// next queued PR is not a stack top (stacks test alone).
+// canFollow reports whether a new batch may be built on last: it is testing.
+// Outside squash-each mode a stack lands through the forge's stack merge, not
+// as tested, so no batch is built on one and a stack top waits its turn; in
+// squash-each mode a stack lands exactly as tested, like any batch.
 func (e *Engine) canFollow(ctx context.Context, last *pg.Batch) (bool, error) {
 	if last.State != pg.BatchStateTesting || len(last.CurrentIds) == 0 {
 		return false, nil
+	}
+	if e.SquashEach {
+		return true, nil
 	}
 	if len(last.CurrentIds) == 1 {
 		entries, err := e.Queue.GetEntriesByIDs(ctx, last.CurrentIds)

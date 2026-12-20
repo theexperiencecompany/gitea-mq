@@ -102,6 +102,20 @@ SET active_batch_id = @active_batch_id, state = 'testing',
     testing_started_at = COALESCE(testing_started_at, NOW())
 WHERE id = ANY(@ids::bigint[]);
 
+-- name: ReleaseEntries :exec
+UPDATE queue_entries
+SET state = 'queued', active_batch_id = NULL, merge_branch_name = NULL,
+    merge_branch_sha = NULL, testing_started_at = NULL
+WHERE id = ANY(@ids::bigint[]);
+
+-- name: RemoveBatchMembers :exec
+UPDATE batches SET
+    member_ids = ARRAY(SELECT t.m FROM unnest(member_ids) WITH ORDINALITY AS t(m, i)
+                       WHERE t.m <> ALL(@ids::bigint[]) ORDER BY t.i),
+    current_ids = ARRAY(SELECT t.m FROM unnest(current_ids) WITH ORDINALITY AS t(m, i)
+                        WHERE t.m <> ALL(@ids::bigint[]) ORDER BY t.i)
+WHERE id = @id AND state IN ('forming', 'testing');
+
 -- name: ClearEntryMergeBranch :exec
 UPDATE queue_entries
 SET merge_branch_name = NULL, merge_branch_sha = NULL

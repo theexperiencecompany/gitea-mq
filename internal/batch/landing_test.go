@@ -255,9 +255,16 @@ func TestBuild_BlockedStackMemberSkipsCI(t *testing.T) {
 	if ent, _ := svc.GetEntry(ctx, e.RepoID, 10); ent != nil {
 		t.Fatal("blocked stack top still queued")
 	}
+	// #20 went back to the queue rather than waiting on the stack's batch.
 	ent20, _ := svc.GetEntry(ctx, e.RepoID, 20)
-	if b.State != pg.BatchStateTesting || !slices.Equal(b.CurrentIds, []int64{ent20.ID}) {
-		t.Fatalf("queue did not move on to #20: %+v", b)
+	if ent20.State != pg.EntryStateQueued || ent20.ActiveBatchID.Valid {
+		t.Fatalf("#20 = %+v, want it back in the queue", ent20)
+	}
+	if b.State != pg.BatchStateDone {
+		t.Fatalf("stack batch = %+v", b)
+	}
+	if b, err = e.FormAndBuild(ctx, "main"); err != nil || b == nil || b.State != pg.BatchStateTesting || !slices.Equal(b.CurrentIds, []int64{ent20.ID}) {
+		t.Fatalf("queue did not move on to #20: %+v, %v", b, err)
 	}
 	if got := dequeued(t, metrics.ReasonNotMergeable) - before; got != 1 {
 		t.Fatalf("not_mergeable ejections = %v, want 1", got)

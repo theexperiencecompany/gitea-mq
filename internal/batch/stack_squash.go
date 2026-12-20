@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"slices"
 	"strings"
 
 	"github.com/Mic92/gitea-mq/internal/forge"
@@ -115,11 +114,8 @@ func (e *Engine) landStackSquashEach(ctx context.Context, b *pg.Batch, ent *pg.Q
 	}
 	b.FfRetries = 0
 
-	landed := b.CurrentIds
-	b.LandedIds = append(b.LandedIds, landed...)
-	b.CurrentIds = nil
-	build := popNext(b)
-	if err := e.Queue.SaveBatch(ctx, b, slices.Concat(landed, b.EjectedIds)...); err != nil {
+	build, err := e.markStackLanded(ctx, b, members)
+	if err != nil {
 		return err
 	}
 	metrics.Dequeued(e.Forge.Kind(), e.Owner, e.Repo, ent, metrics.ReasonMerged)
