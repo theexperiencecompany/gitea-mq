@@ -3,6 +3,7 @@ on:
   push:
     branches:
       - main
+      - squash-each
     tags:
       - "v*"
   workflow_dispatch:
@@ -35,6 +36,7 @@ jobs:
             type=semver,pattern=v{{major}}
             type=sha,format=short
             type=sha,format=long,prefix=
+            type=raw,value=squash-each-${{ github.sha }},enable=${{ github.ref_name == 'squash-each' }}
       - name: Setup Nix
         uses: NixOS/nix-installer-action@a327cb1833c3e1477682d112e58a40b219d22b78 # v1.1.1
         with:

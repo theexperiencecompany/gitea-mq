@@ -22,7 +22,9 @@ the multi-arch image `ghcr.io/theexperiencecompany/gitea-mq:<full commit sha>`
    new permission on the installation. Without it GitHub refuses the batch push
    of any PR that touches `.github/workflows/` (that PR is then ejected with
    `push_rejected`; the rest still land).
-2. In `.env` set `GITEA_MQ_BATCH_LINEAR=true` and keep
+2. In `.env` set `GITEA_MQ_BATCH_LAND=squash-each` (PRs land through GitHub's
+   squash merge and show as merged; the batch is tested on the linear build)
+   or `GITEA_MQ_BATCH_LINEAR=true` (fast-forward of the linear build), and keep
    `GITEA_MQ_BATCH_JOIN_WINDOW=3m` (and `GITEA_MQ_BATCH_MAX=5`,
    `GITEA_MQ_SKIP_QUEUE_IF_UP_TO_DATE=false`).
 3. In `docker-compose.yml` set
@@ -37,6 +39,8 @@ No database migration is involved; state stays in Postgres.
 
 ### Rollback
 
+- Landing mode only: unset `GITEA_MQ_BATCH_LAND` (back to `fast-forward`) and
+  `sudo docker compose up -d gitea-mq`.
 - Linear history only: set `GITEA_MQ_BATCH_LINEAR=false` and
   `sudo docker compose up -d gitea-mq`.
 - Whole image: set `image:` back to the previous tag
