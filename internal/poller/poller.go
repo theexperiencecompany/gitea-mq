@@ -85,6 +85,8 @@ type Deps struct {
 	// heldThisPoll collects them during a poll.
 	Holds        *HoldBoard
 	heldThisPoll map[int64]string
+	// noChecksSince: head SHA -> when it was first seen without any check.
+	noChecksSince map[string]time.Time
 }
 
 func (d *Deps) now() time.Time {
@@ -167,20 +169,27 @@ func (deps *Deps) isPriority(pr *forge.PR) bool {
 
 // prCheckResult evaluates the PR's own head-commit checks against the
 // required checks. Reports CheckSuccess when no CI is configured at all.
-// The failed checks it returns are named for the hold status.
-func prCheckResult(ctx context.Context, deps *Deps, pr *forge.PR, targetBranch string) (monitor.CheckResult, []string, error) {
+// headChecks is a head's CI verdict, the checks that failed, and whether the
+// forge reported no check at all.
+type headChecks struct {
+	res    monitor.CheckResult
+	failed []string
+	none   bool
+}
+
+func prCheckResult(ctx context.Context, deps *Deps, pr *forge.PR, targetBranch string) (headChecks, error) {
 	requiredChecks, err := monitor.ResolveRequiredChecks(ctx, deps.Forge, deps.Owner, deps.Repo, targetBranch, deps.FallbackChecks)
 	if err != nil {
-		return monitor.CheckWaiting, nil, fmt.Errorf("resolve required checks for PR #%d: %w", pr.Number, err)
+		return headChecks{res: monitor.CheckWaiting}, fmt.Errorf("resolve required checks for PR #%d: %w", pr.Number, err)
 	}
 	return headCheckResult(ctx, deps, pr, requiredChecks)
 }
 
 // headCheckResult is prCheckResult with the required checks already resolved.
-func headCheckResult(ctx context.Context, deps *Deps, pr *forge.PR, requiredChecks []string) (monitor.CheckResult, []string, error) {
+func headCheckResult(ctx context.Context, deps *Deps, pr *forge.PR, requiredChecks []string) (headChecks, error) {
 	checks, err := deps.Forge.GetCheckStates(ctx, deps.Owner, deps.Repo, pr.HeadSHA)
 	if err != nil {
-		return monitor.CheckWaiting, nil, fmt.Errorf("get check states for PR #%d: %w", pr.Number, err)
+		return headChecks{res: monitor.CheckWaiting}, fmt.Errorf("get check states for PR #%d: %w", pr.Number, err)
 	}
 
 	// gitea-mq/* mirrors are our own output, not external CI.
@@ -193,11 +202,14 @@ func headCheckResult(ctx context.Context, deps *Deps, pr *forge.PR, requiredChec
 	}
 
 	if len(requiredChecks) == 0 && len(externalStatuses) == 0 {
-		return monitor.CheckSuccess, nil, nil
+		return headChecks{res: monitor.CheckSuccess}, nil
 	}
 
+	if len(externalStatuses) > 0 {
+		delete(deps.noChecksSince, pr.HeadSHA)
+	}
 	res, _, _ := monitor.EvaluateChecks(externalStatuses, requiredChecks)
-	return res, monitor.FailedChecks(externalStatuses, requiredChecks), nil
+	return headChecks{res: res, failed: monitor.FailedChecks(externalStatuses, requiredChecks), none: len(externalStatuses) == 0}, nil
 }
 
 // PollOnce runs a single reconcile cycle for one repository.
@@ -365,20 +377,15 @@ func enqueuePR(ctx context.Context, deps *Deps, result *PollResult, pr *forge.PR
 		return
 	}
 
-	res, failed, err := prCheckResult(ctx, deps, pr, targetBranch)
+	hc, err := prCheckResult(ctx, deps, pr, targetBranch)
 	if err != nil {
 		result.Errors = append(result.Errors, fmt.Errorf("check CI status for PR #%d: %w", pr.Number, err))
 		return
 	}
-	switch {
-	case res == monitor.CheckSuccess:
-	case !sayWhy:
-		return
-	case res == monitor.CheckFailure:
-		markWaiting(ctx, deps, pr.Number, pr.HeadSHA, checksFailedStatus(failed))
-		return
-	default:
-		markWaiting(ctx, deps, pr.Number, pr.HeadSHA, "Waiting for this PR's checks")
+	if hc.res != monitor.CheckSuccess {
+		if sayWhy {
+			markWaiting(ctx, deps, pr.Number, pr.HeadSHA, heldReason(ctx, deps, pr.Number, pr.HeadSHA, hc, true))
+		}
 		return
 	}
 
@@ -553,19 +560,15 @@ func stackMembersGreen(ctx context.Context, deps *Deps, result *PollResult, pr *
 		if !ok {
 			continue
 		}
-		res, _, err := headCheckResult(ctx, deps, member, requiredChecks)
+		hc, err := headCheckResult(ctx, deps, member, requiredChecks)
 		if err != nil {
 			result.Errors = append(result.Errors, fmt.Errorf("check CI status for stack member #%d of PR #%d: %w", m.Number, pr.Number, err))
 			return false
 		}
-		switch res {
-		case monitor.CheckSuccess:
+		if hc.res == monitor.CheckSuccess {
 			continue
-		case monitor.CheckFailure:
-			markWaiting(ctx, deps, pr.Number, pr.HeadSHA, fmt.Sprintf("Not queued: stack member #%d's checks failed", m.Number))
-		default:
-			markWaiting(ctx, deps, pr.Number, pr.HeadSHA, fmt.Sprintf("Not queued: stack member #%d's checks are running", m.Number))
 		}
+		markWaiting(ctx, deps, pr.Number, pr.HeadSHA, heldReason(ctx, deps, m.Number, member.HeadSHA, hc, false))
 		return false
 	}
 	return true
@@ -764,10 +767,10 @@ func handleSuccessTimeout(ctx context.Context, deps *Deps, result *PollResult, e
 	}
 
 	if pr != nil && !timedOut(deps.now(), entry.CompletedAt, deps.CheckTimeout) {
-		res, _, err := prCheckResult(ctx, deps, pr, pr.BaseBranch)
+		hc, err := prCheckResult(ctx, deps, pr, pr.BaseBranch)
 		if err != nil {
 			slog.Warn("success timeout: could not evaluate PR checks", "pr", entry.PrNumber, "error", err)
-		} else if res == monitor.CheckWaiting {
+		} else if hc.res == monitor.CheckWaiting {
 			slog.Info("success timeout deferred: PR checks still pending", "pr", entry.PrNumber)
 			return
 		}
@@ -1009,6 +1012,58 @@ func Run(ctx context.Context, deps *Deps, interval, idleInterval time.Duration) 
 			notifyTickDone(deps)
 		}
 	}
+}
+
+// noChecksGrace is how long a head may have no check at all before the
+// hold says the forge started none.
+const noChecksGrace = 5 * time.Minute
+
+// heldReason says why PR number (the labelled PR itself when self, else a
+// stack member below it) is not green yet: a conflict with its base first
+// (the forge then starts no CI), then failed checks, then checks the forge
+// never started, else checks still running.
+func heldReason(ctx context.Context, deps *Deps, number int64, sha string, hc headChecks, self bool) string {
+	unknown := true
+	pr, err := deps.Forge.GetPR(ctx, deps.Owner, deps.Repo, number)
+	switch {
+	case err != nil:
+		slog.Warn("read PR mergeability for hold reason", "pr", number, "error", err)
+	case pr != nil:
+		if (pr.Mergeable != nil && !*pr.Mergeable) || pr.MergeableState == "dirty" {
+			return fmt.Sprintf("Not queued: #%d conflicts with %s: merge %s into it", number, pr.BaseBranch, pr.BaseBranch)
+		}
+		unknown = pr.Mergeable == nil
+	}
+	if hc.res == monitor.CheckFailure {
+		if self {
+			return checksFailedStatus(hc.failed)
+		}
+		return fmt.Sprintf("Not queued: stack member #%d's checks failed", number)
+	}
+	if hc.none && unknown && deps.noChecksFor(sha) > noChecksGrace {
+		name := "Gitea"
+		if deps.Forge.Kind() == forge.KindGithub {
+			name = "GitHub"
+		}
+		return fmt.Sprintf("Not queued: %s has started no checks on #%d (often a conflict)", name, number)
+	}
+	if self {
+		return "Waiting for this PR's checks"
+	}
+	return fmt.Sprintf("Not queued: stack member #%d's checks are running", number)
+}
+
+// noChecksFor is how long sha has been seen without any check.
+func (d *Deps) noChecksFor(sha string) time.Duration {
+	if d.noChecksSince == nil {
+		d.noChecksSince = map[string]time.Time{}
+	}
+	since, ok := d.noChecksSince[sha]
+	if !ok {
+		since = d.now()
+		d.noChecksSince[sha] = since
+	}
+	return d.now().Sub(since)
 }
 
 // checksFailedStatus names a PR's failed checks, kept short enough for a

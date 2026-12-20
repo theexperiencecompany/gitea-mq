@@ -120,6 +120,7 @@ func toForgePR(p *gh.PullRequest) forge.PR {
 		AutoMergeEnabled: p.GetAutoMerge() != nil,
 		Draft:            p.GetDraft(),
 		MergeableState:   p.GetMergeableState(),
+		Mergeable:        p.Mergeable,
 	}
 }
 

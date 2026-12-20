@@ -2,7 +2,9 @@ package poller_test
 
 import (
 	"context"
+	"fmt"
 	"testing"
+	"time"
 
 	"github.com/Mic92/gitea-mq/internal/batch"
 	"github.com/Mic92/gitea-mq/internal/forge"
@@ -128,4 +130,72 @@ func countOf(xs []string, x string) int {
 		}
 	}
 	return n
+}
+
+// Production, GAIA #2423: the stack said its member's checks were running,
+// but the bottom conflicted with master and GitHub started no CI at all.
+func TestHoldReasonsForConflictsAndMissingChecks(t *testing.T) {
+	no := false
+	for _, tc := range []struct {
+		name      string
+		stack     bool
+		mergeable *bool
+		state     string
+		age       time.Duration
+		want      string
+	}{
+		{"PR conflicts", false, &no, "", 0, "Not queued: #7 conflicts with main: merge main into it"},
+		{"PR dirty", false, nil, "dirty", 0, "Not queued: #7 conflicts with main: merge main into it"},
+		{"stack member conflicts", true, &no, "", 0, "Not queued: #1 conflicts with main: merge main into it"},
+		{"PR without checks", false, nil, "", 6 * time.Minute, "Not queued: GitHub has started no checks on #7 (often a conflict)"},
+		{"stack member without checks", true, nil, "", 6 * time.Minute, "Not queued: GitHub has started no checks on #1 (often a conflict)"},
+		{"PR without checks, young", false, nil, "", 4 * time.Minute, "Waiting for this PR's checks"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			deps, mock, _, ctx, _ := setupLabelTest(t)
+			mock.KindVal = forge.KindGithub
+			now := time.Unix(1_800_000_000, 0)
+			deps.Now = func() time.Time { return now }
+			held := int64(7)
+			prs := []forge.PR{{Number: 7, State: "open", HeadSHA: "h7", BaseBranch: "main", Labels: []string{"merge-queue"}}}
+			if tc.stack {
+				held = 1
+				prs = []forge.PR{
+					{Number: 1, State: "open", HeadBranch: "b1", HeadSHA: "h1", BaseBranch: "main"},
+					{Number: 7, State: "open", HeadBranch: "b7", HeadSHA: "h7", BaseBranch: "b1", Labels: []string{"merge-queue"}},
+				}
+				mock.ResolveStackFn = func(context.Context, string, string, int64) (*forge.Stack, error) {
+					return &forge.Stack{BaseBranch: "main", PRs: []forge.StackPR{{Number: 1, HeadSHA: "h1"}, {Number: 7, HeadSHA: "h7"}}}, nil
+				}
+			}
+			mock.ListOpenPRsFn = func(context.Context, string, string) ([]forge.PR, error) { return prs, nil }
+			mock.GetPRFn = func(_ context.Context, _, _ string, n int64) (*forge.PR, error) {
+				pr := forge.PR{Number: n, State: "open", BaseBranch: "main"}
+				if n == held {
+					pr.Mergeable, pr.MergeableState = tc.mergeable, tc.state
+				}
+				return &pr, nil
+			}
+			mock.GetRequiredChecksFn = func(context.Context, string, string, string) ([]string, error) {
+				return []string{"ci"}, nil
+			}
+			// No runs on the held head; the others are green.
+			mock.GetCheckStatesFn = func(_ context.Context, _, _, sha string) (map[string]forge.Check, error) {
+				if sha == fmt.Sprintf("h%d", held) {
+					return map[string]forge.Check{}, nil
+				}
+				return map[string]forge.Check{"ci": {State: pg.CheckStateSuccess}}, nil
+			}
+			if _, err := poller.PollOnce(ctx, deps); err != nil {
+				t.Fatal(err)
+			}
+			now = now.Add(tc.age)
+			if _, err := poller.PollOnce(ctx, deps); err != nil {
+				t.Fatal(err)
+			}
+			if got := mqStatuses(mock, "h7"); len(got) == 0 || got[len(got)-1] != tc.want {
+				t.Fatalf("statuses on h7 = %q, want last %q", got, tc.want)
+			}
+		})
+	}
 }

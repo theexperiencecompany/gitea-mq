@@ -225,6 +225,9 @@ type PR struct {
 	// now (GitHub's mergeable_state: "clean", "blocked", "dirty", ...); empty
 	// when the forge does not report one.
 	MergeableState string
+	// Mergeable is whether the PR merges into its base without conflicts;
+	// nil while the forge has not computed it (or does not report it).
+	Mergeable *bool
 }
 
 // HasLabel reports whether the PR carries the given label (case-insensitive,
