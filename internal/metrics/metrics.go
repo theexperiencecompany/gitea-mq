@@ -45,6 +45,12 @@ const (
 	// ReasonPushRejected: the forge refused the batch branch push of this PR
 	// alone (found by bisecting the batch), e.g. a missing token permission.
 	ReasonPushRejected Reason = "push_rejected"
+	// ReasonMergeRefused: in squash-each landing the forge refused this PR's
+	// merge (rules, a moved head, a missing token permission).
+	ReasonMergeRefused Reason = "merge_refused"
+	// ReasonMissingPermission: the forge refused this PR because the token
+	// lacks a permission it needs (e.g. GitHub's workflows permission).
+	ReasonMissingPermission Reason = "missing_permission"
 )
 
 var repoLabels = []string{"forge", "owner", "repo"}
@@ -75,6 +81,12 @@ var (
 		Help:      "Batch branches built for CI, including bisection rebuilds.",
 	}, repoLabels)
 
+	landTreeMismatches = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "land_tree_mismatches_total",
+		Help:      "Squash-each landings whose final target tree differs from the tested batch commit.",
+	}, repoLabels)
+
 	batchBuildErrors = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: namespace,
 		Name:      "batch_build_errors_total",
@@ -95,6 +107,11 @@ func Dequeued(kind forge.Kind, owner, repo string, entry *pg.QueueEntry, reason 
 		mergedDuration.WithLabelValues(string(kind), owner, repo).
 			Observe(time.Since(entry.EnqueuedAt.Time).Seconds())
 	}
+}
+
+// LandTreeMismatch records a landing that left the target on an untested tree.
+func LandTreeMismatch(kind forge.Kind, owner, repo string) {
+	landTreeMismatches.WithLabelValues(string(kind), owner, repo).Inc()
 }
 
 // BatchBuildFailed records a batch build that failed as a whole.
@@ -125,7 +142,7 @@ func Handler(stats StatsSource, repos RepoLister) http.Handler {
 	reg.MustRegister(
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
-		enqueued, dequeued, mergedDuration, batchBuilds, batchBuildErrors,
+		enqueued, dequeued, mergedDuration, batchBuilds, batchBuildErrors, landTreeMismatches,
 		&stateCollector{stats: stats, repos: repos, seen: map[branchRef]struct{}{}},
 	)
 	return promhttp.HandlerFor(reg, promhttp.HandlerOpts{})

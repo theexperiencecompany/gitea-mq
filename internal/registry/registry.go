@@ -45,6 +45,7 @@ type Deps struct {
 	BatchMax            int
 	BatchJoinWindow     time.Duration
 	BatchLinear         bool
+	BatchSquashEach     bool
 	BisectMaxSteps      int
 }
 
@@ -122,6 +123,7 @@ func (r *RepoRegistry) Add(ctx context.Context, ref forge.RepoRef) error {
 			BatchMax:       r.deps.BatchMax,
 			JoinWindow:     r.deps.BatchJoinWindow,
 			Linear:         r.deps.BatchLinear,
+			SquashEach:     r.deps.BatchSquashEach,
 			BisectMaxSteps: r.deps.BisectMaxSteps,
 			CheckTimeout:   r.deps.CheckTimeout,
 			FallbackChecks: r.deps.FallbackChecks,

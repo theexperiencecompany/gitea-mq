@@ -57,6 +57,30 @@ type LinearBuilder interface {
 	BuildLinear(ctx context.Context, owner, repo, base string, picks []Pick, branch string) (tip string, steps []MergeStep, err error)
 }
 
+// MergeRefusedError is a PR merge the forge refused, with its HTTP status and
+// message verbatim. Permission names the token permission the forge said is
+// missing (e.g. "workflows"), if any.
+type MergeRefusedError struct {
+	Number     int64
+	Status     int
+	Message    string
+	Permission string
+}
+
+func (e *MergeRefusedError) Error() string {
+	return fmt.Sprintf("forge: merge of PR #%d refused (HTTP %d): %s", e.Number, e.Status, e.Message)
+}
+
+// SquashLander is optionally implemented by forges that can land a PR with
+// their own squash merge (GitHub), so it shows as merged on the forge.
+// SquashMerge merges the PR only if its head is still headSHA and returns the
+// new base commit; a refusal is a *MergeRefusedError. CommitTree returns a
+// commit's tree.
+type SquashLander interface {
+	SquashMerge(ctx context.Context, owner, repo string, number int64, headSHA string) (string, error)
+	CommitTree(ctx context.Context, owner, repo, sha string) (string, error)
+}
+
 func (e *PushDeniedError) Error() string {
 	return fmt.Sprintf("forge: push to %s denied: %s", e.Branch, e.Message)
 }

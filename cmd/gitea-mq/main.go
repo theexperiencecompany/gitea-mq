@@ -67,6 +67,7 @@ func run() error {
 		"batch_max", cfg.BatchMax,
 		"batch_join_window", cfg.BatchJoinWindow,
 		"batch_linear", cfg.BatchLinear,
+		"batch_land", cfg.BatchLand,
 	)
 
 	// Graceful shutdown context.
@@ -138,6 +139,7 @@ func run() error {
 		BatchMax:            cfg.BatchMax,
 		BatchJoinWindow:     cfg.BatchJoinWindow,
 		BatchLinear:         cfg.BatchLinear,
+		BatchSquashEach:     cfg.BatchLand == config.LandSquashEach,
 		BisectMaxSteps:      cfg.BisectMaxSteps,
 	})
 

@@ -33,6 +33,10 @@ const MaxFFRetries = 3
 // cannot build linear batches.
 var ErrNoLinearBuilder = errors.New("batch: forge cannot build linear batches")
 
+// ErrNoSquashLander is returned when SquashEach is set but the forge cannot
+// squash-merge PRs.
+var ErrNoSquashLander = errors.New("batch: forge cannot squash-merge PRs")
+
 // BranchPrefix is the namespace for batch merge branches.
 const BranchPrefix = merge.BranchPrefix + "batch/"
 
@@ -67,6 +71,11 @@ type Engine struct {
 	// (forge.LinearBuilder) instead of merge commits, so the target's history
 	// stays linear. Stacks keep the merge build: they land via the forge.
 	Linear bool
+	// SquashEach lands a green batch by merging each member through the
+	// forge's own squash merge (forge.SquashLander), in queue order, instead
+	// of fast-forwarding the target, so every PR shows as merged. The batch is
+	// tested on a linear build. Stacks keep their own landing.
+	SquashEach bool
 
 	// MergedPoll controls ensureMergedOrClose. Defaults: 200ms × 50 = 10s.
 	MergedPollInterval time.Duration
@@ -341,7 +350,7 @@ func (e *Engine) Build(ctx context.Context, b *pg.Batch) error {
 		tip   string
 		steps []forge.MergeStep
 	)
-	if e.Linear && !isStack {
+	if (e.Linear || e.SquashEach) && !isStack {
 		tip, steps, err = e.buildLinear(ctx, b.TargetBranch, entries, branch)
 	} else {
 		heads := make([]string, len(entries))
@@ -378,6 +387,8 @@ func (e *Engine) Build(ctx context.Context, b *pg.Batch) error {
 			}
 			e.eject(ctx, b, ent, metrics.ReasonConflict, pg.CheckStateFailure, msg,
 				"❌ Removed from merge queue: "+msg+". Please rebase and re-schedule automerge.")
+		case refusal(step.Err) != nil:
+			e.ejectRefused(ctx, b, ent, refusal(step.Err), "")
 		case step.Err != nil:
 			e.eject(ctx, b, ent, metrics.ReasonError, pg.CheckStateError, "Failed to create merge branch",
 				fmt.Sprintf("❌ Removed from merge queue: failed to create merge branch.\n\n```\n%v\n```", step.Err))
@@ -574,6 +585,9 @@ func (e *Engine) HandlePass(ctx context.Context, b *pg.Batch) error {
 			return e.landStack(ctx, b, &entries[0])
 		}
 	}
+	if e.SquashEach {
+		return e.landSquashEach(ctx, b, entries)
+	}
 	statusHeads, err := e.landedStatusHeads(ctx, entries)
 	if err != nil {
 		return err
@@ -642,6 +656,151 @@ func (e *Engine) HandlePass(ctx context.Context, b *pg.Batch) error {
 	wg.Wait()
 
 	return e.finish(ctx, b, build)
+}
+
+// landSquashEach lands a green batch by squash-merging each member through
+// the forge, in queue order, pinned to its tested head, so every PR shows as
+// merged. Each landed PR is persisted at once, so a retry never merges one
+// twice. A refused merge stops the landing: that PR is ejected with the
+// forge's message and the rest is retested on the new target. Once all are
+// merged, the target's tree must equal the tested commit's.
+func (e *Engine) landSquashEach(ctx context.Context, b *pg.Batch, entries []pg.QueueEntry) error {
+	sl, ok := e.Forge.(forge.SquashLander)
+	if !ok {
+		return fmt.Errorf("%w (%s)", ErrNoSquashLander, e.Forge.Kind())
+	}
+	tested := b.BranchSha.String
+	// The merges apply onto the live target, which must be the tested base.
+	up, err := e.Forge.IsUpToDate(ctx, e.Owner, e.Repo, b.TargetBranch, tested)
+	if err != nil {
+		return fmt.Errorf("check target tip of %s: %w", b.TargetBranch, err)
+	}
+	if !up {
+		if e.retryMoved(ctx, b, "before landing") {
+			return e.rebuild(ctx, b)
+		}
+		return e.next(ctx, b)
+	}
+	testedTree, err := sl.CommitTree(ctx, e.Owner, e.Repo, tested)
+	if err != nil {
+		return err
+	}
+
+	desc := fmt.Sprintf("Merged via batch #%d", b.ID)
+	var landed []int64
+	for i := range entries {
+		ent := &entries[i]
+		pr, err := e.Forge.GetPR(ctx, e.Owner, e.Repo, ent.PrNumber)
+		if err != nil {
+			return fmt.Errorf("read PR #%d before merging: %w", ent.PrNumber, err)
+		}
+		if !pr.Merged {
+			// The forge requires the gitea-mq check on the head it merges.
+			logutil.WarnIfErr(e.Forge.SetMQStatus(ctx, e.Owner, e.Repo, ent.PrHeadSha, forge.MQStatus{
+				State: pg.CheckStateSuccess, Description: desc, TargetURL: e.prURL(ent.PrNumber),
+			}), "set mq status failed", "pr", ent.PrNumber)
+			if _, err := sl.SquashMerge(ctx, e.Owner, e.Repo, ent.PrNumber, ent.PrHeadSha); err != nil {
+				var refused *forge.MergeRefusedError
+				if errors.As(err, &refused) {
+					return e.stopSquashLanding(ctx, b, landed, ent, entries[i+1:], refused)
+				}
+				slog.Error("batch squash merge failed; landing paused", "batch", b.ID, "pr", ent.PrNumber,
+					"landed", landed, "error", err)
+				return fmt.Errorf("squash-merge PR #%d: %w", ent.PrNumber, err)
+			}
+		}
+		merge.SkipPendingMirroredChecks(ctx, e.Forge, e.Owner, e.Repo, ent.PrHeadSha)
+		b.LandedIds = append(b.LandedIds, ent.ID)
+		b.CurrentIds = slices.DeleteFunc(b.CurrentIds, func(id int64) bool { return id == ent.ID })
+		if err := e.Queue.SaveBatch(ctx, b, slices.Concat([]int64{ent.ID}, b.EjectedIds)...); err != nil {
+			return err
+		}
+		metrics.Dequeued(e.Forge.Kind(), e.Owner, e.Repo, ent, metrics.ReasonMerged)
+		landed = append(landed, ent.PrNumber)
+	}
+	b.FfRetries = 0
+
+	tip, err := e.Forge.BranchSHA(ctx, e.Owner, e.Repo, b.TargetBranch)
+	if err != nil {
+		return fmt.Errorf("read %s after landing: %w", b.TargetBranch, err)
+	}
+	tree, err := sl.CommitTree(ctx, e.Owner, e.Repo, tip)
+	if err != nil {
+		return err
+	}
+	if tree != testedTree {
+		slog.Error("batch landed on an untested tree", "batch", b.ID, "branch", b.TargetBranch, "tip", tip,
+			"tree", tree, "tested", tested, "tested_tree", testedTree, "prs", landed)
+		metrics.LandTreeMismatch(e.Forge.Kind(), e.Owner, e.Repo)
+		for _, n := range landed {
+			logutil.WarnIfErr(e.Forge.Comment(ctx, e.Owner, e.Repo, n, fmt.Sprintf(
+				"⚠️ Merged via batch #%d, but `%s` at `%s` now differs from the tested batch commit `%s`: "+
+					"something else changed `%s` while gitea-mq was landing, so this exact state was not tested together.",
+				b.ID, b.TargetBranch, tip, tested, b.TargetBranch)), "post comment failed", "pr", n)
+		}
+	} else {
+		slog.Info("batch landed", "batch", b.ID, "sha", tip, "prs", landed, "via", "squash-each")
+	}
+	return e.next(ctx, b)
+}
+
+// ejectRefused ejects a PR whose merge the forge refused, quoting the forge.
+// A refusal for a missing token permission gets its own reason and says
+// which permission to grant.
+func (e *Engine) ejectRefused(ctx context.Context, b *pg.Batch, ent *pg.QueueEntry, refused *forge.MergeRefusedError, extra string) {
+	reason, status := metrics.ReasonMergeRefused, "Merge refused by the forge"
+	hint := "Fix what the forge reports, then re-schedule."
+	if refused.Permission != "" {
+		reason, status = metrics.ReasonMissingPermission, "gitea-mq lacks the "+refused.Permission+" permission"
+		hint = fmt.Sprintf("gitea-mq's token lacks the `%s` permission. For the GitHub App, grant **Repository permissions → "+
+			"Workflows: Read and write** in the App's settings (Developer settings → GitHub Apps → the App → Permissions & events), "+
+			"accept the new permission on the installation, then re-schedule.", refused.Permission)
+		if refused.Permission != "workflows" {
+			hint = fmt.Sprintf("gitea-mq's token lacks the `%s` permission; grant it, then re-schedule.", refused.Permission)
+		}
+	}
+	slog.Error("batch member refused by the forge", "batch", b.ID, "pr", ent.PrNumber, "status", refused.Status,
+		"permission", refused.Permission, "message", refused.Message)
+	e.eject(ctx, b, ent, reason, pg.CheckStateError, status,
+		fmt.Sprintf("❌ Removed from merge queue: the forge refused to merge this PR (HTTP %d):\n\n```\n%s\n```\n\n%s%s",
+			refused.Status, refused.Message, hint, extra))
+}
+
+// refusal returns err's *forge.MergeRefusedError, or nil.
+func refusal(err error) *forge.MergeRefusedError {
+	var refused *forge.MergeRefusedError
+	if errors.As(err, &refused) {
+		return refused
+	}
+	return nil
+}
+
+// stopSquashLanding ejects the PR whose merge the forge refused and sends the
+// members after it back to be retested on the target as it now stands.
+func (e *Engine) stopSquashLanding(ctx context.Context, b *pg.Batch, landed []int64, ent *pg.QueueEntry, rest []pg.QueueEntry, refused *forge.MergeRefusedError) error {
+	slog.Error("batch landing stopped: merge refused", "batch", b.ID, "pr", ent.PrNumber, "status", refused.Status,
+		"message", refused.Message, "permission", refused.Permission, "landed", landed, "retesting", prNumbers(rest))
+	already := "nothing"
+	if len(landed) > 0 {
+		refs := make([]string, len(landed))
+		for i, n := range landed {
+			refs[i] = fmt.Sprintf("#%d", n)
+		}
+		already = strings.Join(refs, ", ")
+	}
+	e.ejectRefused(ctx, b, ent, refused, fmt.Sprintf("\n\nAlready landed from batch #%d: %s.", b.ID, already))
+	b.CurrentIds = ids(rest)
+	if len(rest) == 0 {
+		return e.next(ctx, b)
+	}
+	for i := range rest {
+		logutil.WarnIfErr(e.Forge.SetMQStatus(ctx, e.Owner, e.Repo, rest[i].PrHeadSha, forge.MQStatus{
+			State:       pg.CheckStatePending,
+			Description: fmt.Sprintf("Retesting batch #%d after #%d was refused", b.ID, ent.PrNumber),
+			TargetURL:   e.prURL(rest[i].PrNumber),
+		}), "set mq status failed", "pr", rest[i].PrNumber)
+	}
+	return e.rebuild(ctx, b)
 }
 
 // awaitTarget polls branch until it contains sha (it may already have moved
@@ -1165,6 +1324,12 @@ func (e *Engine) stack(ctx context.Context, base string, heads []string, branch 
 			sha, conflict, err = e.Forge.CreateMergeBranch(ctx, e.Owner, e.Repo, base, head, branch)
 		} else {
 			sha, conflict, err = e.Forge.MergeInto(ctx, e.Owner, e.Repo, branch, head)
+		}
+		var refused *forge.MergeRefusedError
+		if err != nil && !errors.As(err, &refused) {
+			// Not attributable to this PR (GitHub answers 409 for clean merges
+			// too): fail the whole build so it is retried, ejecting nobody.
+			return "", nil, err
 		}
 		steps[i] = forge.MergeStep{Conflict: conflict, Err: err}
 		if !conflict && err == nil {
