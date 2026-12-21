@@ -71,7 +71,7 @@ def main(image: str) -> None:
     ssh(HOST, f"umask 077 && cat > ~/{REMOTE_DIR}/github-app.pem", app["pem"])
     ssh(HOST, f"cat > ~/{REMOTE_DIR}/docker-compose.yml", (HERE / "compose.yml").read_text())
     compose = f"cd ~/{REMOTE_DIR} && IMAGE={image} docker compose"
-    ssh(HOST, f"{compose} down -v --remove-orphans && {compose} pull -q && {compose} up -d --wait")
+    ssh(HOST, f"{compose} down -v --remove-orphans && {compose} pull -q gitea-mq && {compose} up -d --wait")
     for _ in range(30):
         if subprocess.run(["ssh", HOST, "curl -fsS localhost:8090/healthz"], capture_output=True).returncode == 0:
             break

@@ -5,6 +5,7 @@
 #   slow/<any>          added by a queue build: its slow lane sleeps the
 #                       number of seconds in the file (landed files do nothing);
 #                       a re-run of the PR's own CI sleeps three times that
+#   FAIL_ON_RERUN       in the tree: a re-run of the PR's own CI fails at once
 #   LATE_FAIL_IN_QUEUE  in the tree: the slow lane fails after that sleep
 name: CI
 on:
@@ -31,6 +32,9 @@ jobs:
           if [ -e FAIL_IN_QUEUE ] && [ "$GITHUB_EVENT_NAME" = push ]; then
             echo "::error file=FAIL_IN_QUEUE::FAIL_IN_QUEUE is in the batch"; exit 1
           fi
+          if [ -e FAIL_ON_RERUN ] && [ "$GITHUB_EVENT_NAME" = pull_request ] && [ "$GITHUB_RUN_ATTEMPT" -gt 1 ]; then
+            echo "::error file=FAIL_ON_RERUN::this is a re-run"; exit 1
+          fi
   slow:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -44,6 +48,7 @@ jobs:
           secs=$(git diff --name-only --diff-filter=A origin/master...HEAD -- slow/ | xargs -r cat | sort -n | tail -1)
           secs=${secs:-0}
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then secs=$((secs * 3)); fi
+          if [ -e FAIL_ON_RERUN ] && [ "$GITHUB_EVENT_NAME" = pull_request ]; then secs=0; fi
           sleep "$secs"
           if [ -e LATE_FAIL_IN_QUEUE ]; then echo "::error file=LATE_FAIL_IN_QUEUE::late failure"; exit 1; fi
   gate:

@@ -605,18 +605,23 @@ def h3_stack_thread_mid_batch(s: Scenario) -> Iterator[None]:
     assert_thread_blocks(s, prs)
 
 
+def rerun_own_ci(s: Scenario, pr: PR) -> int:
+    head = s.pull(pr)["head"]["sha"]
+    run_id = api(f"repos/{REPO}/actions/runs?event=pull_request&head_sha={head}")["workflow_runs"][0]["id"]
+    run("gh", "run", "rerun", str(run_id), "-R", REPO)
+    s.note(f"re-ran CI {run_id} on #{pr.number}'s head mid-batch")
+    return run_id
+
+
 def s_check_rerun_mid_batch(s: Scenario) -> Iterator[None]:
     """The PR's own CI is re-run mid-batch and outlasts the batch: landing waits for it."""
     pr = s.make_pr("a", {**f(s, "a"), **slow(s, 60)})
     yield
-    head = s.pull(pr)["head"]["sha"]
-    own = api(f"repos/{REPO}/actions/runs?event=pull_request&head_sha={head}")["workflow_runs"][0]
     s.label(pr)
     s.wait_building()
-    run("gh", "run", "rerun", str(own["id"]), "-R", REPO)
-    s.note(f"re-ran CI {own['id']} on #{pr.number}'s head mid-batch")
+    own = rerun_own_ci(s, pr)
     s.wait_merged(pr)
-    again = api(f"repos/{REPO}/actions/runs/{own['id']}")
+    again = api(f"repos/{REPO}/actions/runs/{own}")
     batch = s.queue_runs()[0]
     merged_at = s.pull(pr)["merged_at"]
     s.note(f"batch build done {batch['updated_at']}, re-run {again['status']}/{again['conclusion']} {again['updated_at']}, merged {merged_at}")
@@ -624,6 +629,29 @@ def s_check_rerun_mid_batch(s: Scenario) -> Iterator[None]:
     check(batch["updated_at"] < again["updated_at"], "the re-run finished before the batch did: landing had nothing to wait for")
     s.assert_landed(pr)
     s.assert_tree_tested()
+
+
+def s2_check_rerun_goes_red(s: Scenario) -> Iterator[None]:
+    """The PR's own CI is re-run and fails while the batch is still building."""
+    pr = s.make_pr("a", {**f(s, "a"), **slow(s, 90), "FAIL_ON_RERUN": "x\n"})
+    yield
+    s.label(pr)
+    s.wait_building()
+    own = rerun_own_ci(s, pr)
+
+    def finished() -> dict | None:
+        r = api(f"repos/{REPO}/actions/runs/{own}")
+        return r if r["run_attempt"] > 1 and r["status"] == "completed" else None
+
+    red = s.wait("the re-run to finish", finished)
+    check(red["conclusion"] == "failure", f"the re-run ended {red['conclusion']}, want failure")
+    check(s.queue_runs()[0]["status"] != "completed", "the batch finished before the re-run went red")
+    body = s.wait_ejected(pr)
+    batch = s.queue_runs()[0]
+    s.note(f"re-run red {red['updated_at']}; batch build {batch['status']}/{batch['conclusion']} {batch['updated_at']}")
+    check("quality-gate" in body, f"eject comment does not name the red required check: {body[:400]}")
+    s.note(repr(body[:300]))
+    s.assert_master_unchanged()
 
 
 SCENARIOS = {
@@ -634,6 +662,7 @@ SCENARIOS = {
         k_master_moves_mid_stack, l_stack_middle_fails, m_lower_member_pushed, n_one_culprit_of_three,
         o_parallel_batch_after_failure, p_restarts, q_label_removed_and_closed, r_fixed_after_ejection,
         hs_stack_unresolved_thread, h2_thread_mid_batch, h3_stack_thread_mid_batch, s_check_rerun_mid_batch,
+        s2_check_rerun_goes_red,
     )
 }
 
