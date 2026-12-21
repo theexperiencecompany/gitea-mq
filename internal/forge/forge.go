@@ -297,6 +297,22 @@ func MergeBlockers(ctx context.Context, f Forge, owner, name, base string, numbe
 	return mb.MergeBlockers(ctx, owner, name, base, numbers)
 }
 
+// RequiredCheckPinner is optionally implemented by forges whose branch rules
+// can pin a required check to the app that must report it (GitHub). It returns
+// the app id per pinned check name; anyone may report the others.
+type RequiredCheckPinner interface {
+	RequiredCheckApps(ctx context.Context, owner, name, branch string) (map[string]int64, error)
+}
+
+// RequiredCheckApps returns none for forges without pinned checks.
+func RequiredCheckApps(ctx context.Context, f Forge, owner, name, branch string) (map[string]int64, error) {
+	p, ok := f.(RequiredCheckPinner)
+	if !ok {
+		return nil, nil
+	}
+	return p.RequiredCheckApps(ctx, owner, name, branch)
+}
+
 // Results of a merge the forge runs in the background.
 const (
 	MergePending  = "pending"
@@ -369,6 +385,8 @@ type Check struct {
 	// run's raw conclusion ("failure", "timed_out", "cancelled", ...).
 	App        string
 	Conclusion string
+	// AppID is that app's id, 0 for a commit status.
+	AppID int64
 }
 
 // GithubActionsApp is the app slug of GitHub Actions check runs.

@@ -2,11 +2,15 @@ package webhook_test
 
 import (
 	"bytes"
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
+	"github.com/Mic92/gitea-mq/internal/forge"
 	"github.com/Mic92/gitea-mq/internal/monitor"
+	"github.com/Mic92/gitea-mq/internal/store/pg"
+	"github.com/Mic92/gitea-mq/internal/testutil"
 	"github.com/Mic92/gitea-mq/internal/webhook"
 )
 
@@ -78,5 +82,27 @@ func TestGithubHandler_InstallationTriggersDiscovery(t *testing.T) {
 	ghPost(t, h, "installation_repositories", `{"action":"added"}`, true)
 	if fired != 2 {
 		t.Errorf("discovery fired=%d want 2", fired)
+	}
+}
+
+// The delivery carries the reporting app, so a check pinned to it counts.
+func TestGithubHandler_CheckRunFromThePinnedAppCounts(t *testing.T) {
+	svc, ctx, repoID := testutil.TestQueueService(t)
+	testutil.EnqueueTesting(t, svc, repoID, 42, "sha42", "mergesha")
+	f := &forge.MockForge{
+		GetRequiredChecksFn: func(context.Context, string, string, string) ([]string, error) { return []string{"quality-gate"}, nil },
+		RequiredCheckAppsFn: func(context.Context, string, string, string) (map[string]int64, error) {
+			return map[string]int64{"quality-gate": 15368}, nil
+		},
+	}
+	rm := &webhook.RepoMonitor{Deps: &monitor.Deps{Forge: f, Queue: svc, Owner: "org", Repo: "app", RepoID: repoID}}
+	h := webhook.GithubHandler([]byte(testSecret), webhook.MapRepoLookup{"github:org/app": rm}, svc, nil)
+
+	body := `{"action":"completed","check_run":{"name":"quality-gate","status":"completed","conclusion":"success","head_sha":"mergesha","app":{"id":15368,"slug":"github-actions"}},"repository":{"name":"app","owner":{"login":"org"}}}`
+	if w := ghPost(t, h, "check_run", body, true); w.Code != http.StatusOK {
+		t.Fatalf("code = %d", w.Code)
+	}
+	if ent, _ := svc.GetEntry(ctx, repoID, 42); ent.State != pg.EntryStateSuccess {
+		t.Fatalf("entry = %s, want success", ent.State)
 	}
 }

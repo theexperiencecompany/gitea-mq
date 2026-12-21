@@ -167,49 +167,26 @@ func (deps *Deps) isPriority(pr *forge.PR) bool {
 	return deps.PriorityLabel != "" && pr.HasLabel(deps.PriorityLabel)
 }
 
-// prCheckResult evaluates the PR's own head-commit checks against the
-// required checks. Reports CheckSuccess when no CI is configured at all.
-// headChecks is a head's CI verdict, the checks that failed, and whether the
-// forge reported no check at all.
-type headChecks struct {
-	res    monitor.CheckResult
-	failed []string
-	none   bool
+// prCheckResult evaluates pr's own head-commit checks against what
+// targetBranch requires.
+func prCheckResult(ctx context.Context, deps *Deps, pr *forge.PR, targetBranch string) (monitor.HeadChecks, error) {
+	reqs, err := monitor.ResolveRequirements(ctx, deps.Forge, deps.Owner, deps.Repo, targetBranch, deps.FallbackChecks)
+	if err != nil {
+		return monitor.HeadChecks{}, fmt.Errorf("resolve required checks for PR #%d: %w", pr.Number, err)
+	}
+	return headCheckResult(ctx, deps, pr, reqs)
 }
 
-func prCheckResult(ctx context.Context, deps *Deps, pr *forge.PR, targetBranch string) (headChecks, error) {
-	requiredChecks, err := monitor.ResolveRequiredChecks(ctx, deps.Forge, deps.Owner, deps.Repo, targetBranch, deps.FallbackChecks)
+// headCheckResult is prCheckResult with the requirements already resolved.
+func headCheckResult(ctx context.Context, deps *Deps, pr *forge.PR, reqs monitor.Requirements) (monitor.HeadChecks, error) {
+	hc, err := reqs.Head(ctx, deps.Forge, deps.Owner, deps.Repo, pr.HeadSHA)
 	if err != nil {
-		return headChecks{res: monitor.CheckWaiting}, fmt.Errorf("resolve required checks for PR #%d: %w", pr.Number, err)
+		return hc, fmt.Errorf("check PR #%d's head: %w", pr.Number, err)
 	}
-	return headCheckResult(ctx, deps, pr, requiredChecks)
-}
-
-// headCheckResult is prCheckResult with the required checks already resolved.
-func headCheckResult(ctx context.Context, deps *Deps, pr *forge.PR, requiredChecks []string) (headChecks, error) {
-	checks, err := deps.Forge.GetCheckStates(ctx, deps.Owner, deps.Repo, pr.HeadSHA)
-	if err != nil {
-		return headChecks{res: monitor.CheckWaiting}, fmt.Errorf("get check states for PR #%d: %w", pr.Number, err)
-	}
-
-	// gitea-mq/* mirrors are our own output, not external CI.
-	var externalStatuses []pg.CheckStatus
-	for ctxName, c := range checks {
-		if forge.IsOwnContext(ctxName) {
-			continue
-		}
-		externalStatuses = append(externalStatuses, pg.CheckStatus{Context: ctxName, State: c.State})
-	}
-
-	if len(requiredChecks) == 0 && len(externalStatuses) == 0 {
-		return headChecks{res: monitor.CheckSuccess}, nil
-	}
-
-	if len(externalStatuses) > 0 {
+	if !hc.None {
 		delete(deps.noChecksSince, pr.HeadSHA)
 	}
-	res, _, _ := monitor.EvaluateChecks(externalStatuses, requiredChecks)
-	return headChecks{res: res, failed: monitor.FailedChecks(externalStatuses, requiredChecks), none: len(externalStatuses) == 0}, nil
+	return hc, nil
 }
 
 // PollOnce runs a single reconcile cycle for one repository.
@@ -382,7 +359,7 @@ func enqueuePR(ctx context.Context, deps *Deps, result *PollResult, pr *forge.PR
 		result.Errors = append(result.Errors, fmt.Errorf("check CI status for PR #%d: %w", pr.Number, err))
 		return
 	}
-	if hc.res != monitor.CheckSuccess {
+	if hc.Result != monitor.CheckSuccess {
 		if sayWhy {
 			// The PR list carries no mergeability; read the PR itself.
 			fresh, err := deps.Forge.GetPR(ctx, deps.Owner, deps.Repo, pr.Number)
@@ -547,7 +524,7 @@ func stackMembersGreen(ctx context.Context, deps *Deps, result *PollResult, pr *
 		return true
 	}
 	// Resolved once: all members are held to the stack base's required checks.
-	requiredChecks, err := monitor.ResolveRequiredChecks(ctx, deps.Forge, deps.Owner, deps.Repo, target, deps.FallbackChecks)
+	reqs, err := monitor.ResolveRequirements(ctx, deps.Forge, deps.Owner, deps.Repo, target, deps.FallbackChecks)
 	if err != nil {
 		result.Errors = append(result.Errors, fmt.Errorf("resolve required checks for stack of PR #%d: %w", pr.Number, err))
 		return false
@@ -588,12 +565,12 @@ func stackMembersGreen(ctx context.Context, deps *Deps, result *PollResult, pr *
 		if !ok {
 			continue
 		}
-		hc, err := headCheckResult(ctx, deps, member, requiredChecks)
+		hc, err := headCheckResult(ctx, deps, member, reqs)
 		if err != nil {
 			result.Errors = append(result.Errors, fmt.Errorf("check CI status for stack member #%d of PR #%d: %w", m.Number, pr.Number, err))
 			return false
 		}
-		if hc.res == monitor.CheckSuccess {
+		if hc.Result == monitor.CheckSuccess {
 			continue
 		}
 		markWaiting(ctx, deps, pr.Number, pr.HeadSHA, heldReason(deps, fresh[m.Number], m.Number, member.HeadSHA, hc, false))
@@ -798,7 +775,7 @@ func handleSuccessTimeout(ctx context.Context, deps *Deps, result *PollResult, e
 		hc, err := prCheckResult(ctx, deps, pr, pr.BaseBranch)
 		if err != nil {
 			slog.Warn("success timeout: could not evaluate PR checks", "pr", entry.PrNumber, "error", err)
-		} else if hc.res == monitor.CheckWaiting {
+		} else if hc.Result == monitor.CheckWaiting {
 			slog.Info("success timeout deferred: PR checks still pending", "pr", entry.PrNumber)
 			return
 		}
@@ -1061,18 +1038,18 @@ func conflictStatus(pr *forge.PR) string {
 // (the forge then starts no CI), then failed checks, then checks the forge
 // never started, else checks still running. fresh is the PR read by itself
 // (nil when that failed): only it carries mergeability.
-func heldReason(deps *Deps, fresh *forge.PR, number int64, sha string, hc headChecks, self bool) string {
+func heldReason(deps *Deps, fresh *forge.PR, number int64, sha string, hc monitor.HeadChecks, self bool) string {
 	if conflicting(fresh) {
 		return conflictStatus(fresh)
 	}
 	unknown := fresh == nil || fresh.Mergeable == nil
-	if hc.res == monitor.CheckFailure {
+	if hc.Result == monitor.CheckFailure {
 		if self {
-			return checksFailedStatus(hc.failed)
+			return checksFailedStatus(hc.Failed)
 		}
 		return fmt.Sprintf("Not queued: stack member #%d's checks failed", number)
 	}
-	if hc.none && unknown && deps.noChecksFor(sha) > noChecksGrace {
+	if hc.None && unknown && deps.noChecksFor(sha) > noChecksGrace {
 		name := "Gitea"
 		if deps.Forge.Kind() == forge.KindGithub {
 			name = "GitHub"

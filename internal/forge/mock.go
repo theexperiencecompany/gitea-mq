@@ -33,6 +33,7 @@ type MockForge struct {
 	DeleteBranchFn      func(ctx context.Context, owner, name, branch string) error
 	ListBranchesFn      func(ctx context.Context, owner, name string) ([]string, error)
 	BranchSHAFn         func(ctx context.Context, owner, name, branch string) (string, error)
+	RequiredCheckAppsFn func(ctx context.Context, owner, name, branch string) (map[string]int64, error)
 	MergeBlockersFn     func(ctx context.Context, owner, name, base string, numbers []int64) (map[int64][]string, error)
 	LastMergeResultFn   func(ctx context.Context, owner, name string, number int64) (*MergeResult, error)
 	BuildLinearFn       func(ctx context.Context, owner, repo, base string, picks []Pick, branch string) (string, []MergeStep, error)
@@ -231,6 +232,14 @@ func (m *MockForge) BranchSHA(ctx context.Context, owner, name, branch string) (
 		return m.BranchSHAFn(ctx, owner, name, branch)
 	}
 	return "", nil
+}
+
+func (m *MockForge) RequiredCheckApps(ctx context.Context, owner, name, branch string) (map[string]int64, error) {
+	m.record("RequiredCheckApps", owner, name, branch)
+	if m.RequiredCheckAppsFn != nil {
+		return m.RequiredCheckAppsFn(ctx, owner, name, branch)
+	}
+	return nil, nil
 }
 
 func (m *MockForge) MergeBlockers(ctx context.Context, owner, name, base string, numbers []int64) (map[int64][]string, error) {

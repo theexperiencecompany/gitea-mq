@@ -15,6 +15,7 @@ import (
 	"github.com/Mic92/gitea-mq/internal/batch"
 	"github.com/Mic92/gitea-mq/internal/forge"
 	"github.com/Mic92/gitea-mq/internal/merge"
+	"github.com/Mic92/gitea-mq/internal/metrics"
 	"github.com/Mic92/gitea-mq/internal/monitor"
 	"github.com/Mic92/gitea-mq/internal/poller"
 	"github.com/Mic92/gitea-mq/internal/queue"
@@ -106,6 +107,8 @@ func (r *RepoRegistry) Add(ctx context.Context, ref forge.RepoRef) error {
 	if err != nil {
 		return err
 	}
+
+	metrics.RegisterRepo(ref)
 
 	pollerCtx, cancel := context.WithCancel(r.parentCtx)
 	// Buffer one so a webhook never blocks; coalescing is fine because the

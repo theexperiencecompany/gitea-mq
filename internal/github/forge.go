@@ -228,6 +228,42 @@ func (f *githubForge) GetRequiredChecks(ctx context.Context, owner, name, branch
 	return out, nil
 }
 
+// RequiredCheckApps returns the App each required check of branch is pinned
+// to (integration_id in a ruleset, app_id in classic protection; -1 is any).
+func (f *githubForge) RequiredCheckApps(ctx context.Context, owner, name, branch string) (map[string]int64, error) {
+	c, err := f.app.ClientForRepo(owner, name)
+	if err != nil {
+		return nil, err
+	}
+	rules, _, err := c.Repositories.GetRulesForBranch(ctx, owner, name, branch, nil)
+	if err != nil {
+		return nil, err
+	}
+	apps := map[string]int64{}
+	for _, r := range rules.RequiredStatusChecks {
+		for _, sc := range r.Parameters.RequiredStatusChecks {
+			if id := sc.IntegrationID; id != nil && *id > 0 {
+				apps[sc.Context] = *id
+			}
+		}
+	}
+	rsc, resp, err := c.Repositories.GetRequiredStatusChecks(ctx, owner, name, branch)
+	if err != nil {
+		if resp != nil && resp.StatusCode == http.StatusNotFound {
+			return apps, nil
+		}
+		return nil, fmt.Errorf("get branch protection checks for %s: %w", branch, err)
+	}
+	if rsc.Checks != nil {
+		for _, sc := range *rsc.Checks {
+			if id := sc.AppID; id != nil && *id > 0 {
+				apps[sc.Context] = *id
+			}
+		}
+	}
+	return apps, nil
+}
+
 func (f *githubForge) GetCheckStates(ctx context.Context, owner, name, sha string) (map[string]forge.Check, error) {
 	c, err := f.app.ClientForRepo(owner, name)
 	if err != nil {
@@ -257,6 +293,7 @@ func (f *githubForge) GetCheckStates(ctx context.Context, owner, name, sha strin
 			Description: cr.GetOutput().GetSummary(),
 			TargetURL:   cr.GetDetailsURL(),
 			App:         cr.GetApp().GetSlug(),
+			AppID:       cr.GetApp().GetID(),
 			Conclusion:  cr.GetConclusion(),
 		}
 	}
@@ -666,9 +703,10 @@ func (f *githubForge) graphql(ctx context.Context, c *gh.Client, query string, v
 	return json.Unmarshal(body.Data, out)
 }
 
-const prMergeStateQuery = `query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$number){isDraft mergeable reviewDecision reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{isResolved}}}}}`
+const prMergeStateQuery = `query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$number){merged isDraft mergeable reviewDecision reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{isResolved}}}}}`
 
 type prMergeState struct {
+	merged     bool
 	draft      bool
 	mergeable  string // MERGEABLE, CONFLICTING, UNKNOWN
 	decision   string // APPROVED, CHANGES_REQUESTED, REVIEW_REQUIRED, ""
@@ -682,6 +720,7 @@ func (f *githubForge) prMergeState(ctx context.Context, c *gh.Client, owner, nam
 		var data struct {
 			Repository struct {
 				PullRequest struct {
+					Merged         bool    `json:"merged"`
 					IsDraft        bool    `json:"isDraft"`
 					Mergeable      string  `json:"mergeable"`
 					ReviewDecision *string `json:"reviewDecision"`
@@ -701,7 +740,7 @@ func (f *githubForge) prMergeState(ctx context.Context, c *gh.Client, owner, nam
 			return st, fmt.Errorf("merge state of PR #%d: %w", number, err)
 		}
 		pr := data.Repository.PullRequest
-		st.draft, st.mergeable = pr.IsDraft, pr.Mergeable
+		st.merged, st.draft, st.mergeable = pr.Merged, pr.IsDraft, pr.Mergeable
 		if pr.ReviewDecision != nil {
 			st.decision = *pr.ReviewDecision
 		}
@@ -741,8 +780,8 @@ func requiresThreadResolution(ctx context.Context, c *gh.Client, owner, name, ba
 
 // MergeBlockers reports what makes GitHub refuse to merge each PR into base:
 // a draft, conflicts, requested changes or a missing approval, and unresolved
-// review threads where base requires them resolved. Required checks are left
-// out, since the gitea-mq check itself is pending until the queue lands.
+// review threads where base requires them resolved. An already merged PR has
+// none. Required checks are left out, since the gitea-mq check itself is pending until the queue lands.
 func (f *githubForge) MergeBlockers(ctx context.Context, owner, name, base string, numbers []int64) (map[int64][]string, error) {
 	c, err := f.app.ClientForRepo(owner, name)
 	if err != nil {
@@ -757,6 +796,9 @@ func (f *githubForge) MergeBlockers(ctx context.Context, owner, name, base strin
 		st, err := f.prMergeState(ctx, c, owner, name, n)
 		if err != nil {
 			return nil, err
+		}
+		if st.merged {
+			continue
 		}
 		var bs []string
 		if st.draft {

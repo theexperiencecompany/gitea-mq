@@ -68,6 +68,61 @@ func ResolveRequiredChecks(ctx context.Context, f forge.Forge, owner, repo, targ
 	return fallback, nil
 }
 
+// Requirements are the checks a target branch requires, and the app each one
+// is pinned to by the forge's rules.
+type Requirements struct {
+	Checks []string
+	apps   map[string]int64
+}
+
+func ResolveRequirements(ctx context.Context, f forge.Forge, owner, repo, targetBranch string, fallback []string) (Requirements, error) {
+	checks, err := ResolveRequiredChecks(ctx, f, owner, repo, targetBranch, fallback)
+	if err != nil {
+		return Requirements{}, err
+	}
+	apps, err := forge.RequiredCheckApps(ctx, f, owner, repo, targetBranch)
+	if err != nil {
+		return Requirements{}, fmt.Errorf("get required check apps for %s: %w", targetBranch, err)
+	}
+	return Requirements{Checks: checks, apps: apps}, nil
+}
+
+// Counts reports whether a result named name may decide a build: a check
+// pinned to an app counts only from that app.
+func (r Requirements) Counts(name string, c forge.Check) bool {
+	app, pinned := r.apps[name]
+	return !pinned || c.AppID == app
+}
+
+// HeadChecks is a PR head's CI verdict, the checks that failed, and whether
+// the forge reported no check at all.
+type HeadChecks struct {
+	Result CheckResult
+	Failed []string
+	None   bool
+}
+
+// Head evaluates sha's own checks, leaving out gitea-mq's. It is CheckSuccess
+// when nothing is required and no CI reported.
+func (r Requirements) Head(ctx context.Context, f forge.Forge, owner, repo, sha string) (HeadChecks, error) {
+	checks, err := f.GetCheckStates(ctx, owner, repo, sha)
+	if err != nil {
+		return HeadChecks{Result: CheckWaiting}, fmt.Errorf("get check states of %s: %w", sha, err)
+	}
+	var external []pg.CheckStatus
+	for name, c := range checks {
+		// gitea-mq/* mirrors are our own output, not external CI.
+		if !forge.IsOwnContext(name) && r.Counts(name, c) {
+			external = append(external, pg.CheckStatus{Context: name, State: c.State})
+		}
+	}
+	if len(r.Checks) == 0 && len(external) == 0 {
+		return HeadChecks{Result: CheckSuccess, None: true}, nil
+	}
+	res, _, _ := EvaluateChecks(external, r.Checks)
+	return HeadChecks{Result: res, Failed: FailedChecks(external, r.Checks), None: len(external) == 0}, nil
+}
+
 // EvaluateChecks compares recorded check statuses against required checks.
 // Returns CheckSuccess if all required pass, CheckFailure if any required
 // failed, CheckWaiting otherwise. The second string is the failed check name,
@@ -262,6 +317,15 @@ func ApplyCheck(ctx context.Context, deps *Deps, entry *pg.QueueEntry, checkCtx 
 // a commit status event for a merge branch. It records the status, evaluates
 // checks, and triggers success/failure handling as appropriate.
 func ProcessCheckStatus(ctx context.Context, deps *Deps, entry *pg.QueueEntry, checkContext string, c forge.Check) error {
+	reqs, err := ResolveRequirements(ctx, deps.Forge, deps.Owner, deps.Repo, entry.TargetBranch, deps.FallbackChecks)
+	if err != nil {
+		return err
+	}
+	if !reqs.Counts(checkContext, c) {
+		slog.Warn("ignored a required check reported by another app than the branch rules name", "pr", entry.PrNumber,
+			"check", checkContext, "app", c.App, "app_id", c.AppID)
+		return nil
+	}
 	if deps.Batch != nil && entry.ActiveBatchID.Valid {
 		return deps.Batch.HandleCheck(ctx, entry, checkContext, c)
 	}
@@ -271,17 +335,12 @@ func ProcessCheckStatus(ctx context.Context, deps *Deps, entry *pg.QueueEntry, c
 		return fmt.Errorf("save check status for PR #%d: %w", entry.PrNumber, err)
 	}
 
-	requiredChecks, err := ResolveRequiredChecks(ctx, deps.Forge, deps.Owner, deps.Repo, entry.TargetBranch, deps.FallbackChecks)
-	if err != nil {
-		return fmt.Errorf("resolve required checks: %w", err)
-	}
-
 	statuses, err := deps.Queue.GetCheckStatuses(ctx, entry.ID)
 	if err != nil {
 		return fmt.Errorf("get check statuses for PR #%d: %w", entry.PrNumber, err)
 	}
 
-	result, failedCheck, failedURL := EvaluateChecks(statuses, requiredChecks)
+	result, failedCheck, failedURL := EvaluateChecks(statuses, reqs.Checks)
 
 	switch result {
 	case CheckSuccess:

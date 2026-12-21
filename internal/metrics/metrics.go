@@ -39,8 +39,8 @@ const (
 	// ReasonNotLanded: the forge accepted the landing (fast-forward or stack
 	// merge) but the target never showed it within the bounded wait.
 	ReasonNotLanded Reason = "not_landed"
-	// ReasonNotMergeable: a stack member was blocked (unresolved threads,
-	// conflicts, missing review, draft) before its merge was attempted.
+	// ReasonNotMergeable: the target's rules block the PR or a stack member
+	// (unresolved threads, conflicts, missing review, draft, red head checks).
 	ReasonNotMergeable Reason = "not_mergeable"
 	// ReasonPushRejected: the forge refused the batch branch push of this PR
 	// alone (found by bisecting the batch), e.g. a missing token permission.
@@ -52,6 +52,26 @@ const (
 	// lacks a permission it needs (e.g. GitHub's workflows permission).
 	ReasonMissingPermission Reason = "missing_permission"
 )
+
+var reasons = []Reason{
+	ReasonMerged,
+	ReasonClosed,
+	ReasonRetargeted,
+	ReasonPushed,
+	ReasonCancelled,
+	ReasonDraft,
+	ReasonBlocked,
+	ReasonCheckFailed,
+	ReasonTimeout,
+	ReasonSuccessTimeout,
+	ReasonConflict,
+	ReasonError,
+	ReasonNotLanded,
+	ReasonNotMergeable,
+	ReasonPushRejected,
+	ReasonMergeRefused,
+	ReasonMissingPermission,
+}
 
 var repoLabels = []string{"forge", "owner", "repo"}
 
@@ -105,6 +125,23 @@ var (
 		Help:      "Batch builds that failed as a whole (clone, fetch, push) and are retried.",
 	}, repoLabels)
 )
+
+// RegisterRepo exports repo's counters at 0, so increase() sees the first
+// event. batch_fail_fast_total is left out: its check names are not known up
+// front. Like every counter here, they outlive the repo's removal.
+func RegisterRepo(ref forge.RepoRef) {
+	labels := []string{string(ref.Forge), ref.Owner, ref.Name}
+	for _, c := range []*prometheus.CounterVec{enqueued, batchBuilds, batchBuildErrors, landTreeMismatches} {
+		c.WithLabelValues(labels...)
+	}
+	mergedDuration.WithLabelValues(labels...)
+	for _, r := range reasons {
+		dequeued.WithLabelValues(append(labels, string(r))...)
+	}
+	for _, r := range []RebuildReason{RebuildBaseChanged, RebuildBaseNotLanded} {
+		followerRebuilds.WithLabelValues(append(labels, string(r))...)
+	}
+}
 
 // Enqueued records a PR entering the queue.
 func Enqueued(kind forge.Kind, owner, repo string) {

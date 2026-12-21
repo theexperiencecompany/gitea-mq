@@ -3,6 +3,9 @@ package registry_test
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -10,8 +13,10 @@ import (
 	"github.com/Mic92/gitea-mq/internal/forge"
 	"github.com/Mic92/gitea-mq/internal/gitea"
 	"github.com/Mic92/gitea-mq/internal/merge"
+	"github.com/Mic92/gitea-mq/internal/metrics"
 	"github.com/Mic92/gitea-mq/internal/queue"
 	"github.com/Mic92/gitea-mq/internal/registry"
+	"github.com/Mic92/gitea-mq/internal/store/pg"
 	"github.com/Mic92/gitea-mq/internal/testutil"
 )
 
@@ -59,6 +64,37 @@ func TestAddAndLookup(t *testing.T) {
 	}
 	if m.RepoID == 0 {
 		t.Error("expected non-zero RepoID")
+	}
+}
+
+type noStats struct{}
+
+func (noStats) EntryStats(context.Context) ([]pg.QueueEntryStatsRow, error) { return nil, nil }
+
+func (noStats) LiveBatchStats(context.Context) ([]pg.LiveBatchStatsRow, error) { return nil, nil }
+
+// Prometheus increase() misses a counter's first event unless the series was
+// already there at 0, so an alert on it could not fire.
+func TestAdd_ExportsCountersAtZero(t *testing.T) {
+	reg, ctx := newTestRegistry(t)
+	if err := reg.Add(ctx, giteaRef("org", "fresh")); err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	metrics.Handler(noStats{}, reg).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	const repo = `forge="gitea",owner="org",`
+	for _, want := range []string{
+		`gitea_mq_land_tree_mismatches_total{` + repo + `repo="fresh"} 0`,
+		`gitea_mq_batch_build_errors_total{` + repo + `repo="fresh"} 0`,
+		`gitea_mq_batch_builds_total{` + repo + `repo="fresh"} 0`,
+		`gitea_mq_prs_enqueued_total{` + repo + `repo="fresh"} 0`,
+		`gitea_mq_prs_dequeued_total{` + repo + `reason="not_landed",repo="fresh"} 0`,
+		`gitea_mq_batch_follower_rebuilds_total{` + repo + `reason="base_not_landed",repo="fresh"} 0`,
+		`gitea_mq_merged_pr_queue_duration_seconds_count{` + repo + `repo="fresh"} 0`,
+	} {
+		if !strings.Contains(rec.Body.String(), want+"\n") {
+			t.Errorf("/metrics lacks %q", want)
+		}
 	}
 }
 

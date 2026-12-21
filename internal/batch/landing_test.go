@@ -231,6 +231,9 @@ func TestBuild_BlockedStackMemberSkipsCI(t *testing.T) {
 	e, f, svc, ctx := setup(t, 10, 20)
 	stackFor(f, 10)
 	f.MergeBlockersFn = func(_ context.Context, _, _, base string, numbers []int64) (map[int64][]string, error) {
+		if slices.Equal(numbers, []int64{20}) {
+			return nil, nil
+		}
 		if base != "main" || !slices.Equal(numbers, []int64{8, 9, 10}) {
 			t.Errorf("MergeBlockers(%q, %v)", base, numbers)
 		}

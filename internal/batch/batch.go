@@ -377,23 +377,30 @@ func (e *Engine) Build(ctx context.Context, b *pg.Batch) error {
 	if err != nil {
 		return fmt.Errorf("resolve stacks: %w", err)
 	}
-	isStack := false
+	// Before a CI run is spent; checks still running are left to the landing.
+	keep, _, err := e.ejectUnmergeable(ctx, b, entries)
+	if err != nil {
+		return fmt.Errorf("check mergeability: %w", err)
+	}
+	if len(keep) == 0 {
+		return e.next(ctx, b)
+	}
+	if len(keep) < len(entries) {
+		// Saved now: a failed build is retried from the row, and must not
+		// eject the same PR again.
+		if err := e.Queue.SaveBatch(ctx, b, b.EjectedIds...); err != nil {
+			return err
+		}
+		entries = keep
+	}
 	var members []forge.StackPR
 	if len(entries) == 1 {
 		members, err = e.stackMembers(ctx, &entries[0])
 		if err != nil {
 			return fmt.Errorf("resolve stacks: %w", err)
 		}
-		blocked, err := e.ejectBlockedStack(ctx, b, &entries[0], members)
-		if err != nil {
-			return fmt.Errorf("check stack mergeability: %w", err)
-		}
-		if blocked {
-			b.CurrentIds = nil
-			return e.next(ctx, b)
-		}
-		isStack = len(members) >= 2
 	}
+	isStack := len(members) >= 2
 
 	var (
 		tip   string
@@ -506,32 +513,6 @@ func (e *Engine) stackMembers(ctx context.Context, ent *pg.QueueEntry) ([]forge.
 		return nil, nil
 	}
 	return slices.DeleteFunc(slices.Clone(members), func(m forge.StackPR) bool { return m.Merged }), nil
-}
-
-// ejectBlockedStack ejects a stack top when the forge says a member cannot
-// merge (unresolved threads, conflicts, missing review), so neither a CI run
-// nor a doomed stack merge is spent on it. members are its unmerged members;
-// fewer than two means ent lands by fast-forward and is not checked.
-func (e *Engine) ejectBlockedStack(ctx context.Context, b *pg.Batch, ent *pg.QueueEntry, members []forge.StackPR) (bool, error) {
-	if len(members) < 2 {
-		return false, nil
-	}
-	blockers, err := forge.MergeBlockers(ctx, e.Forge, e.Owner, e.Repo, b.TargetBranch, stackNumbers(members))
-	if err != nil || len(blockers) == 0 {
-		return false, err
-	}
-	var list strings.Builder
-	for _, m := range members {
-		if bs := blockers[m.Number]; len(bs) > 0 {
-			fmt.Fprintf(&list, "- #%d: %s\n", m.Number, strings.Join(bs, "; "))
-		}
-	}
-	slog.Warn("batch stack not mergeable", "batch", b.ID, "pr", ent.PrNumber,
-		"members", stackNumbers(members), "blockers", blockers)
-	e.eject(ctx, b, ent, metrics.ReasonNotMergeable, pg.CheckStateFailure, "A stack member cannot be merged",
-		"❌ Removed from merge queue: this stack cannot be merged into `"+b.TargetBranch+"` yet:\n\n"+list.String()+
-			"\nFix these, then re-schedule.")
-	return true, nil
 }
 
 func stackNumbers(members []forge.StackPR) []int64 {
@@ -690,6 +671,20 @@ func (e *Engine) HandlePass(ctx context.Context, b *pg.Batch) error {
 			return e.next(ctx, b)
 		}
 		return e.rebuild(ctx, b)
+	}
+	// Threads, reviews and head checks can change while the batch tests, and
+	// a token that bypasses the branch rules lands regardless of them.
+	keep, waiting, err := e.ejectUnmergeable(ctx, b, entries)
+	switch {
+	case err != nil:
+		return fmt.Errorf("check mergeability: %w", err)
+	case len(keep) == 0:
+		return e.next(ctx, b)
+	case len(keep) < len(entries):
+		return e.rebuild(ctx, b)
+	case waiting:
+		// The batch stays testing: the next check event or poll retries.
+		return nil
 	}
 	if len(entries) == 1 {
 		top, err := e.isStackTop(ctx, &entries[0])
@@ -1049,18 +1044,9 @@ func (e *Engine) landStack(ctx context.Context, b *pg.Batch, ent *pg.QueueEntry)
 		}
 		return e.next(ctx, b)
 	}
-	// Threads or reviews can change while the stack sits in CI.
 	members, err := e.stackMembers(ctx, ent)
 	if err != nil {
 		return fmt.Errorf("resolve stack of PR #%d: %w", ent.PrNumber, err)
-	}
-	blocked, err := e.ejectBlockedStack(ctx, b, ent, members)
-	if err != nil {
-		return fmt.Errorf("check stack mergeability: %w", err)
-	}
-	if blocked {
-		b.CurrentIds = nil
-		return e.next(ctx, b)
 	}
 	// In squash-each mode the build replays each member, so no head is in it;
 	// the tree check after the merge proves what landed instead.

@@ -70,6 +70,7 @@ func GithubHandler(secret []byte, repos RepoLookup, queueSvc *queue.Service, tri
 				Description: cr.GetOutput().GetSummary(),
 				TargetURL:   cr.GetDetailsURL(),
 				App:         cr.GetApp().GetSlug(),
+				AppID:       cr.GetApp().GetID(),
 				Conclusion:  cr.GetConclusion(),
 			}
 			routeCheck(r.Context(), rm, queueSvc, cr.GetHeadSHA(), cr.GetName(), check)

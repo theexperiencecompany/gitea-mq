@@ -75,6 +75,20 @@ func newFakeForge() *fakeForge {
 	f.BranchSHAFn = func(context.Context, string, string, string) (string, error) {
 		return f.target, nil
 	}
+	// A PR is queued only once its head's required checks are green.
+	f.GetCheckStatesFn = func(ctx context.Context, o, r, _ string) (map[string]forge.Check, error) {
+		out := map[string]forge.Check{"ci": {State: pg.CheckStateSuccess}}
+		if f.GetRequiredChecksFn != nil {
+			required, err := f.GetRequiredChecksFn(ctx, o, r, "main")
+			if err != nil {
+				return nil, err
+			}
+			for _, c := range required {
+				out[c] = forge.Check{State: pg.CheckStateSuccess}
+			}
+		}
+		return out, nil
+	}
 	return f
 }
 

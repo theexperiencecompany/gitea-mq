@@ -58,6 +58,7 @@ type CheckRun struct {
 	DetailsURL string
 	Output     struct{ Title, Summary string }
 	App        string // app slug, e.g. "github-actions"
+	AppID      int64
 	// Annotations feeds GET /check-runs/{id}/annotations.
 	Annotations []Annotation
 }
@@ -150,6 +151,9 @@ type Repo struct {
 	// required_status_checks rule, decoupled from Rulesets so tests can
 	// stub rule evaluation directly.
 	RequiredChecks map[string][]string
+
+	// CheckApps[context] is the integration_id its required check is pinned to.
+	CheckApps map[string]int64
 
 	// ThreadResolution[branch] adds a pull_request rule requiring review
 	// threads resolved to /rules/branches/{b}.
@@ -638,7 +642,7 @@ func checkRunJSON(c *CheckRun) map[string]any {
 		out["conclusion"] = c.Conclusion
 	}
 	if c.App != "" {
-		out["app"] = map[string]any{"slug": c.App}
+		out["app"] = map[string]any{"slug": c.App, "id": c.AppID}
 	}
 	return out
 }
@@ -1248,12 +1252,17 @@ func (s *Server) hRulesForBranch(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	checks := rp.RequiredChecks[b]
 	threads := rp.ThreadResolution[b]
+	apps := rp.CheckApps
 	s.mu.Unlock()
 	rules := []any{}
 	if len(checks) > 0 {
 		var rc []map[string]any
 		for _, c := range checks {
-			rc = append(rc, map[string]any{"context": c})
+			sc := map[string]any{"context": c}
+			if id := apps[c]; id != 0 {
+				sc["integration_id"] = id
+			}
+			rc = append(rc, sc)
 		}
 		rules = append(rules, map[string]any{
 			"type": "required_status_checks",
@@ -1420,6 +1429,7 @@ func (s *Server) gqlPullRequest(w http.ResponseWriter, vars map[string]any) {
 		decision = p.ReviewDecision
 	}
 	pr := map[string]any{
+		"merged":         p.Merged,
 		"isDraft":        p.Draft,
 		"mergeable":      mergeable,
 		"reviewDecision": decision,

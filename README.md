@@ -292,12 +292,18 @@ Landings are verified, never assumed:
   batch is removed with a comment naming the tested SHA and the actual tip,
   and the queue moves on. If the branch cannot be read at all, the batch is
   kept and the landing retried on the next check event.
-- Before a GitHub stack is built for CI, and again right before its stack
-  merge, gitea-mq asks GitHub whether every member can merge: drafts, merge
-  conflicts, requested changes or a missing approval, and unresolved review
-  threads where the target requires them resolved. A blocked stack is removed
-  with a comment listing each member's blocker, so no CI run or doomed merge is
-  spent on it.
+- Before a batch is built for CI, and again right before it lands, gitea-mq
+  checks every PR in it, and every member of a stack, against the target's
+  rules: drafts, merge conflicts, requested changes or a missing approval,
+  unresolved review threads where the target requires them resolved, and the
+  required checks on the PR's own head. This matters because GitHub does not
+  enforce a ruleset on an App that bypasses it. A blocked PR (or stack) is
+  removed with a comment listing what blocks it, and the rest of the batch is
+  retested without it. A required check still running on a head holds the
+  landing until it finishes.
+- A required check that the rules pin to an app (GitHub's `integration_id`)
+  counts only when that app reports it.
+- `commit_message_pattern` is not enforced. Require a PR title check instead.
 - GitHub's stack merge answers `202` and runs in the background, where
   repository rules are only evaluated later. gitea-mq keeps the request's UUID,
   polls `GET /pulls/{n}/merge-async/{uuid}` alongside the members' merged
@@ -493,11 +499,11 @@ batch gauges additionally carry the target `branch`.
 | `gitea_mq_queue_oldest_entry_timestamp_seconds{branch}` | gauge | Enqueue time of the oldest entry (only while the branch queue is non-empty) |
 | `gitea_mq_live_batches{branch,state}` | gauge | Live batches per target branch and `forming`/`testing` state |
 | `gitea_mq_prs_enqueued_total` | counter | PRs added to the queue |
-| `gitea_mq_prs_dequeued_total{reason}` | counter | PRs that left the queue: `merged`, `closed`, `retargeted`, `pushed`, `cancelled`, `draft`, `blocked`, `check_failed`, `timeout`, `success_timeout`, `conflict`, `error`, `not_landed` (the forge accepted a landing that never showed up), `not_mergeable` (a stack member was blocked before its merge), `push_rejected` (the forge refused a linear batch push of this PR), `merge_refused` and `missing_permission` (the forge refused this PR's merge) |
+| `gitea_mq_prs_dequeued_total{reason}` | counter | PRs that left the queue: `merged`, `closed`, `retargeted`, `pushed`, `cancelled`, `draft`, `blocked`, `check_failed`, `timeout`, `success_timeout`, `conflict`, `error`, `not_landed` (the forge accepted a landing that never showed up), `not_mergeable` (the target's rules block the PR or a stack member), `push_rejected` (the forge refused a linear batch push of this PR), `merge_refused` and `missing_permission` (the forge refused this PR's merge) |
 | `gitea_mq_merged_pr_queue_duration_seconds` | histogram | Enqueue-to-merge time for merged PRs |
 | `gitea_mq_batch_builds_total` | counter | Batch branches built, including bisection rebuilds |
 | `gitea_mq_batch_follower_rebuilds_total{reason}` | counter | Parallel batches rebuilt because the batch under them was rebuilt or did not land as tested |
-| `gitea_mq_batch_fail_fast_total{check}` | counter | Batches failed early by their first failed GitHub Actions job (`GITEA_MQ_FAIL_FAST`) |
+| `gitea_mq_batch_fail_fast_total{check}` | counter | Batches failed early by their first failed GitHub Actions job (`GITEA_MQ_FAIL_FAST`). Has no series until a job first fails, so do not alert on its `increase()`; the other counters start at 0 |
 | `gitea_mq_land_tree_mismatches_total` | counter | Squash-each landings that left the target on a tree other than the tested one |
 | `gitea_mq_batch_build_errors_total` | counter | Batch builds that failed as a whole (clone, fetch, push) and are retried on the next tick |
 

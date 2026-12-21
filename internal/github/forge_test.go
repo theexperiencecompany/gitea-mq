@@ -123,6 +123,26 @@ func TestForge_GetRequiredChecks_MergesClassicProtection(t *testing.T) {
 	}
 }
 
+// The ruleset names the app a required check must come from; -1 and none
+// mean any app.
+func TestForge_RequiredCheckApps(t *testing.T) {
+	srv, f := newTestForge(t)
+	repo := srv.Repo("org", "app")
+	repo.RequiredChecks["main"] = []string{"quality-gate", "any", "legacy"}
+	repo.CheckApps = map[string]int64{"quality-gate": 15368, "any": -1}
+	repo.CheckRuns["abc"] = []*ghfake.CheckRun{{ID: 1, Name: "quality-gate", Status: "completed", Conclusion: "success", App: "github-actions", AppID: 15368}}
+	ctx := context.Background()
+
+	got, err := forge.RequiredCheckApps(ctx, f, "org", "app", "main")
+	if err != nil || len(got) != 1 || got["quality-gate"] != 15368 {
+		t.Fatalf("apps = %v, %v", got, err)
+	}
+	checks, err := f.GetCheckStates(ctx, "org", "app", "abc")
+	if err != nil || checks["quality-gate"].AppID != 15368 {
+		t.Fatalf("checks = %+v, %v", checks, err)
+	}
+}
+
 func TestForge_GetCheckStates_MapsRunsAndExcludesSelf(t *testing.T) {
 	srv, f := newTestForge(t)
 	repo := srv.Repo("org", "app")
@@ -381,13 +401,15 @@ func TestForge_MergeBlockers(t *testing.T) {
 	srv.AddPR("org", "app", ghfake.PR{Number: 2, BaseRef: "main", Draft: true, Mergeable: "CONFLICTING", ReviewDecision: "CHANGES_REQUESTED"})
 	srv.AddPR("org", "app", ghfake.PR{Number: 3, BaseRef: "main", ResolvedThreads: 4, ReviewDecision: "APPROVED"})
 	srv.AddPR("org", "app", ghfake.PR{Number: 4, BaseRef: "main", UnresolvedThreads: 1, ReviewDecision: "REVIEW_REQUIRED"})
+	// Merged by a landing that was not recorded: nothing is left to block.
+	srv.AddPR("org", "app", ghfake.PR{Number: 5, BaseRef: "main", Merged: true, UnresolvedThreads: 1})
 	mb, ok := f.(forge.MergeBlockerFinder)
 	if !ok {
 		t.Fatal("github forge does not report merge blockers")
 	}
 	ctx := context.Background()
 
-	got, err := mb.MergeBlockers(ctx, "org", "app", "main", []int64{1, 2, 3, 4})
+	got, err := mb.MergeBlockers(ctx, "org", "app", "main", []int64{1, 2, 3, 4, 5})
 	if err != nil {
 		t.Fatal(err)
 	}
