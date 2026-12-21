@@ -1,8 +1,10 @@
 # The sandbox's whole CI, shaped like gaia's: lanes behind one required
 # quality-gate, plus the required "Validate PR Title". Failure on demand:
-#   FAIL           in the tree: the lint lane fails everywhere
-#   FAIL_IN_QUEUE  in the tree: the lint lane fails only on a queue batch push
-#   SLOW           in the tree: the slow lane takes 90 s (to see fail-fast)
+#   FAIL                in the tree: the lint lane fails everywhere
+#   FAIL_IN_QUEUE       in the tree: the lint lane fails, only on a queue build
+#   slow/<any>          added by a queue build: its slow lane sleeps the
+#                       number of seconds in the file (landed files do nothing)
+#   LATE_FAIL_IN_QUEUE  in the tree: the slow lane fails after that sleep
 name: CI
 on:
   pull_request:
@@ -30,10 +32,17 @@ jobs:
           fi
   slow:
     runs-on: ubuntu-24.04
-    timeout-minutes: 3
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: if [ -e SLOW ]; then sleep 90; fi
+        with:
+          fetch-depth: 0
+      - name: Sleep, then fail, on demand
+        if: github.event_name == 'push'
+        run: |
+          secs=$(git diff --name-only --diff-filter=A origin/master...HEAD -- slow/ | xargs -r cat | sort -n | tail -1)
+          sleep "${secs:-0}"
+          if [ -e LATE_FAIL_IN_QUEUE ]; then echo "::error file=LATE_FAIL_IN_QUEUE::late failure"; exit 1; fi
   gate:
     name: quality-gate
     needs: [lint, slow]

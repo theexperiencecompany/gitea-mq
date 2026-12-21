@@ -11,15 +11,17 @@ import shutil
 import sys
 import time
 import traceback
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from sandboxlib import LABEL, REPO, TRUNK, WORK, api, graphql, run, sandbox_app  # noqa: E402
+from sandboxlib import HOST, LABEL, REPO, TRUNK, WORK, api, run, sandbox_app  # noqa: E402
 
 POLL = 10
 LAND_TIMEOUT = 12 * 60
 HOLD_TIMEOUT = 5 * 60
 CLONE = WORK / "clone"
+CONTAINER = "gitea-mq-sandbox-gitea-mq-1"
 BOT = sandbox_app()["slug"] + "[bot]"
 RUN_ID = time.strftime("%m%d%H%M%S")
 
@@ -109,10 +111,9 @@ class Scenario:
 
     def mq_status(self, pr: PR) -> str:
         head = self.pull(pr)["head"]["sha"]
-        for st in api(f"repos/{REPO}/commits/{head}/statuses?per_page=100"):
-            if st["context"] == "gitea-mq":
-                return f"{st['state']}: {st['description']}"
-        return ""
+        # On GitHub the queue reports through a check run, not a commit status.
+        runs = api(f"repos/{REPO}/commits/{head}/check-runs?check_name=gitea-mq")["check_runs"]
+        return f"{runs[0]['conclusion'] or runs[0]['status']}: {runs[0]['output']['summary']}" if runs else ""
 
     def wait(self, what: str, fn, timeout: int = LAND_TIMEOUT):
         deadline = time.time() + timeout
@@ -122,6 +123,31 @@ class Scenario:
                 return got
             time.sleep(POLL)
         raise Failed(f"timed out after {timeout}s waiting for {what}")
+
+    def wait_green(self) -> None:
+        """Every open PR of the scenario has its own required checks green, so labelling acts at once."""
+
+        def green(pr: PR) -> bool:
+            runs = api(f"repos/{REPO}/commits/{self.pull(pr)['head']['sha']}/check-runs?per_page=100")["check_runs"]
+            ok = {r["name"] for r in runs if r["conclusion"] == "success"}
+            return {"quality-gate", "Validate PR Title"} <= ok
+
+        todo = [p for p in self.prs if self.pull(p)["state"] == "open"]
+        self.wait("the PRs' own checks", lambda: all(green(p) for p in todo))
+
+    def wait_building(self) -> None:
+        self.wait("a queue build to start", self.queue_runs)
+
+    def move_master(self, pr: PR) -> None:
+        run("gh", "pr", "merge", str(pr.number), "-R", REPO, "--squash", "--admin")
+        git("fetch", "-q", "origin")
+        self.note(f"master moved: #{pr.number} admin-merged")
+
+    def merge_master_into(self, pr: PR) -> None:
+        git("checkout", "-q", pr.branch)
+        git("merge", "-q", "--no-edit", "--no-ff", f"origin/{TRUNK}")
+        git("push", "-q", "origin", pr.branch)
+        self.note(f"git merge origin/{TRUNK} into #{pr.number}")
 
     def wait_merged(self, *prs: PR, timeout: int = LAND_TIMEOUT) -> None:
         def done():
@@ -184,20 +210,24 @@ class Scenario:
         check(master_sha() == self.start_sha, f"master moved from {self.start_sha[:10]} to {master_sha()[:10]}")
 
     def assert_tree_tested(self) -> None:
-        """Master's tree is the tree of the last green queue build since the scenario began."""
-        runs = api(f"repos/{REPO}/actions/runs?event=push&per_page=50&created=>={self.start_time}")["workflow_runs"]
-        green = [r for r in runs if r["head_branch"].startswith("gitea-mq/") and r["conclusion"] == "success"]
-        check(bool(green), "no green queue build (push to gitea-mq/**) since the scenario began")
-        tested = api(f"repos/{REPO}/git/commits/{green[0]['head_sha']}")["tree"]["sha"]
+        """Master's tree is the tree of a green queue build of this scenario."""
         landed = api(f"repos/{REPO}/git/commits/{master_sha()}")["tree"]["sha"]
-        check(tested == landed, f"master tree {landed[:10]} != tested tree {tested[:10]} ({green[0]['head_branch']})")
-        self.note(f"master tree == tested tree of {green[0]['head_branch']} @ {green[0]['head_sha'][:10]}")
+        green = [r for r in self.queue_runs() if r["conclusion"] == "success"]
+        for run_ in green:
+            if api(f"repos/{REPO}/git/commits/{run_['head_sha']}")["tree"]["sha"] == landed:
+                self.note(f"master tree == tested tree of {run_['head_branch']} @ {run_['head_sha'][:10]}")
+                return
+        raise Failed(f"UNTESTED TREE: master tree {landed[:10]} is in none of the green queue builds {[r['head_sha'][:10] for r in green]}")
+
+    def queue_runs(self) -> list[dict]:
+        """CI runs of the queue's own branches since the scenario began, newest first."""
+        runs = api(f"repos/{REPO}/actions/runs?event=push&per_page=50&created=>={self.start_time}")["workflow_runs"]
+        return [r for r in runs if r["head_branch"].startswith("gitea-mq/")]
 
     def batch_of(self, pr: PR) -> str:
-        for body in self.bot_comments(pr):
-            if body.startswith("✅") and "via batch #" in body:
-                return body.split("via batch #", 1)[1].split(".")[0]
-        return ""
+        """The batch that landed pr, from the queue's check run ('Merged via batch #N')."""
+        _, _, batch = self.mq_status(pr).partition("via batch #")
+        return batch
 
     # --- lifecycle ----------------------------------------------------------
 
@@ -212,14 +242,23 @@ class Scenario:
             api(f"repos/{REPO}/git/refs/heads/{pr.branch}", "DELETE", check=False)
 
 
-def stack(s: Scenario, n: int) -> list[PR]:
-    prs, base = [], TRUNK
-    for i in range(1, n + 1):
-        pr = s.make_pr(f"s{i}", {f"stack/{RUN_ID}-{s.name}-{i}.txt": f"{i}\n"}, base=base)
-        prs.append(pr)
-        base = pr.branch
+def slow(s: Scenario, secs: int) -> dict[str, str]:
+    """Files that make the queue build of this PR last at least secs."""
+    return {f"slow/{RUN_ID}-{s.name}": f"{secs}\n"}
+
+
+def link(s: Scenario, prs: list[PR]) -> None:
     run("gh", "stack", "link", *[f"https://github.com/{REPO}/pull/{p.number}" for p in prs], cwd=CLONE)
     s.note("linked stack " + " <- ".join(f"#{p.number}" for p in prs))
+
+
+def stack(s: Scenario, n: int, extra: dict[int, dict[str, str]] | None = None) -> list[PR]:
+    """n stacked PRs, bottom first; extra adds files to member i (1 = bottom)."""
+    prs: list[PR] = []
+    for i in range(1, n + 1):
+        base = prs[-1].branch if prs else TRUNK
+        prs.append(s.make_pr(f"s{i}", {**f(s, f"s{i}"), **(extra or {}).get(i, {})}, base=base))
+    link(s, prs)
     return prs
 
 
@@ -228,18 +267,22 @@ def f(s: Scenario, key: str) -> dict[str, str]:
 
 
 # --- scenarios ------------------------------------------------------------
+# Each opens its PRs, yields, then labels and asserts. All PRs are opened first,
+# so their own CI runs together; the queue still sees one scenario at a time.
 
 
-def a_single(s: Scenario) -> None:
+def a_single(s: Scenario) -> Iterator[None]:
     pr = s.make_pr("a", f(s, "a"))
+    yield
     s.label(pr)
     s.wait_merged(pr)
     s.assert_landed(pr)
     s.assert_tree_tested()
 
 
-def b_batch_of_two(s: Scenario) -> None:
+def b_batch_of_two(s: Scenario) -> Iterator[None]:
     p1, p2 = s.make_pr("a", f(s, "a")), s.make_pr("b", f(s, "b"))
+    yield
     s.label(p1, p2)
     s.wait_merged(p1, p2)
     s.assert_landed(p1, p2)
@@ -249,8 +292,9 @@ def b_batch_of_two(s: Scenario) -> None:
     s.assert_tree_tested()
 
 
-def c_stack_of_three(s: Scenario) -> None:
+def c_stack_of_three(s: Scenario) -> Iterator[None]:
     prs = stack(s, 3)
+    yield
     s.label(prs[-1])
     s.wait_merged(*prs)
     for p in prs:
@@ -259,42 +303,40 @@ def c_stack_of_three(s: Scenario) -> None:
     s.assert_tree_tested()
 
 
-def d_conflict(s: Scenario) -> None:
+def d_conflict(s: Scenario) -> Iterator[None]:
     path = f"conflict/{RUN_ID}.txt"
     seed = s.make_pr("seed", {path: "base\n"})
-    run("gh", "pr", "merge", str(seed.number), "-R", REPO, "--squash", "--admin")
-    s.note(f"#{seed.number} merged directly (admin) to create {path}")
-    git("fetch", "-q", "origin")
+    s.move_master(seed)
     mine = s.make_pr("mine", {path: "mine\n"})
     theirs = s.make_pr("theirs", {path: "theirs\n"})
-    run("gh", "pr", "merge", str(theirs.number), "-R", REPO, "--squash", "--admin")
-    s.note(f"#{theirs.number} merged directly (admin); #{mine.number} now conflicts")
-    s.start_sha = master_sha()
+    s.move_master(theirs)
+    yield
     s.label(mine)
     s.wait_hold(mine, "conflicts with master")
     s.assert_master_unchanged()
 
 
-def e_failing_check(s: Scenario) -> None:
-    pr = s.make_pr("a", {**f(s, "a"), "FAIL_IN_QUEUE": "x\n", "SLOW": "x\n"})
+def e_failing_check(s: Scenario) -> Iterator[None]:
+    pr = s.make_pr("a", {**f(s, "a"), "FAIL_IN_QUEUE": "x\n", **slow(s, 60)})
+    yield
     s.label(pr)
     body = s.wait_ejected(pr)
     check("[lint](" in body, f"eject comment does not name the failed job lint: {body[:400]}")
     ejected_at = [c for c in api(f"repos/{REPO}/issues/{pr.number}/comments") if c["user"]["login"] == BOT][-1]["created_at"]
-    runs = api(f"repos/{REPO}/actions/runs?event=push&per_page=20&created=>={s.start_time}")["workflow_runs"]
-    queue = [r for r in runs if r["head_branch"].startswith("gitea-mq/")]
+    queue = s.queue_runs()
     check(bool(queue), "no queue build ran")
-    slow = next(j for j in api(f"repos/{REPO}/actions/runs/{queue[0]['id']}/jobs")["jobs"] if j["name"] == "slow")
-    done = slow["completed_at"] or "still running"
+    lane = next(j for j in api(f"repos/{REPO}/actions/runs/{queue[0]['id']}/jobs")["jobs"] if j["name"] == "slow")
+    done = lane["completed_at"] or "still running"
     s.note(f"ejected at {ejected_at}; slow lane finished at {done}")
-    check(slow["completed_at"] is None or ejected_at < slow["completed_at"], "the queue waited for the slow lane instead of failing fast")
+    check(lane["conclusion"] != "success" or ejected_at < lane["completed_at"], "the queue waited for the slow lane instead of failing fast")
     s.assert_master_unchanged()
 
 
-def f_push_mid_batch(s: Scenario) -> None:
-    pr = s.make_pr("a", f(s, "a"))
+def f_push_mid_batch(s: Scenario) -> Iterator[None]:
+    pr = s.make_pr("a", {**f(s, "a"), **slow(s, 60)})
+    yield
     s.label(pr)
-    s.wait("a queue build to start", lambda: [r for r in api(f"repos/{REPO}/actions/runs?event=push&created=>={s.start_time}")["workflow_runs"] if r["head_branch"].startswith("gitea-mq/")])
+    s.wait_building()
     path, content = f"files/{RUN_ID}-{s.name}-late.txt", "late\n"
     sha = s.push_more(pr, {path: content}, "fix: late commit")
     s.note(f"pushed {sha[:10]} to #{pr.number} mid-batch")
@@ -307,16 +349,17 @@ def f_push_mid_batch(s: Scenario) -> None:
     s.assert_tree_tested()
 
 
-def g_workflow_change(s: Scenario) -> None:
+def g_workflow_change(s: Scenario) -> Iterator[None]:
     noop = "name: noop\non: workflow_dispatch\njobs:\n  noop:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo noop " + RUN_ID + "\n"
     pr = s.make_pr("a", {".github/workflows/noop.yml": noop})
+    yield
     s.label(pr)
     s.wait_merged(pr)
     s.assert_landed(pr)
     s.assert_tree_tested()
 
 
-def h_unresolved_thread(s: Scenario) -> None:
+def h_unresolved_thread(s: Scenario) -> Iterator[None]:
     pr = s.make_pr("a", f(s, "a"))
     d = s.pull(pr)
     api(f"repos/{REPO}/pulls/{pr.number}/comments", "POST", {
@@ -324,6 +367,7 @@ def h_unresolved_thread(s: Scenario) -> None:
         "path": next(iter(f(s, "a"))), "line": 1, "side": "RIGHT",
     })
     s.note(f"opened a review thread on #{pr.number}")
+    yield
     s.label(pr)
 
     def reason():
@@ -341,29 +385,182 @@ def h_unresolved_thread(s: Scenario) -> None:
     s.assert_master_unchanged()
 
 
-def i_stack_and_followers(s: Scenario) -> None:
-    prs = stack(s, 2)
-    s.label(prs[-1])
-    time.sleep(2 * POLL)
+def i_stack_and_followers(s: Scenario) -> Iterator[None]:
+    prs = stack(s, 2, {1: slow(s, 60)})
     p1, p2 = s.make_pr("p1", f(s, "p1")), s.make_pr("p2", f(s, "p2"))
+    yield
+    s.label(prs[-1])
+    s.wait_building()
     s.label(p1, p2)
     s.wait_merged(p1, p2)
     b1, b2 = s.batch_of(p1), s.batch_of(p2)
     check(b1 != "" and b1 == b2, f"followers landed from batches {b1!r} and {b2!r}, want one")
-    stack_state = [s.pull(p)["merged"] for p in prs]
-    s.note(f"followers via batch #{b1}; stack merged: {stack_state}")
+    s.note(f"followers via batch #{b1}")
+    s.wait_merged(*prs)
+    s.assert_landed(*prs, p1, p2)
+    built = min(r["created_at"] for r in s.queue_runs() if r["head_branch"] == f"gitea-mq/batch/{b1}")
+    stack_landed = s.pull(prs[-1])["merged_at"]
+    s.note(f"follower build started {built}, stack landed {stack_landed}")
+    check(built < stack_landed, "the followers' build waited for the stack to land")
+    s.assert_tree_tested()
+
+
+def j_stack_with_master_merges(s: Scenario) -> Iterator[None]:
+    movers = [s.make_pr(f"mover{i}", f(s, f"mover{i}")) for i in (1, 2, 3)]
+    prs: list[PR] = []
+    for i in range(1, 7):
+        prs.append(s.make_pr(f"s{i}", f(s, f"s{i}"), base=prs[-1].branch if prs else TRUNK))
+        if i in (1, 3, 5):  # these members hold their own merge of a newer master
+            s.move_master(movers.pop())
+            s.merge_master_into(prs[-1])
+    late = s.make_pr("late", f(s, "late"))
+    s.move_master(late)  # and master has moved again since
+    link(s, prs)
+    yield
+    s.label(prs[-1])
+    s.wait_merged(*prs)
+    s.assert_landed(*prs)
+    s.assert_tree_tested()
+
+
+def k_master_moves_mid_stack(s: Scenario) -> Iterator[None]:
+    prs = stack(s, 2, {1: slow(s, 60)})
+    mover = s.make_pr("mover", f(s, "mover"))
+    yield
+    s.label(prs[-1])
+    s.wait_building()
+    s.move_master(mover)
+    check(not any(r["conclusion"] for r in s.queue_runs()), "the queue build finished before master moved: not a mid-batch move")
+    s.wait_merged(*prs)
+    s.assert_landed(mover, *prs)
+    s.note(f"queue builds: {len(s.queue_runs())}")
+    s.assert_tree_tested()
+
+
+def l_stack_middle_fails(s: Scenario) -> Iterator[None]:
+    prs = stack(s, 3, {2: {"FAIL_IN_QUEUE": "x\n"}})
+    yield
+    s.label(prs[-1])
+    body = s.wait_ejected(prs[-1])
+    check("[lint](" in body, f"eject comment does not name the failed job lint: {body[:400]}")
+    for p in prs:
+        check(not s.pull(p)["merged"], f"#{p.number} landed although the stack failed")
+    s.assert_master_unchanged()
+
+
+def m_lower_member_pushed(s: Scenario) -> Iterator[None]:
+    """A push to the bottom member that the members above do not contain."""
+    prs = stack(s, 3, {1: slow(s, 60)})
+    yield
+    top = prs[-1]
+    s.label(top)
+    s.wait_building()
+    late = f"files/{RUN_ID}-{s.name}-late.txt"
+    s.note(f"pushed {s.push_more(prs[0], {late: 'late'}, 'fix: late commit')[:10]} to #{prs[0].number} without a restack")
+
+    def settled() -> str:
+        if all(s.pull(p)["merged"] for p in prs):
+            return "landed"
+        if LABEL not in s.labels(top):
+            return "ejected"
+        st = s.mq_status(top)
+        return f"held ({st})" if "Not queued" in st and "running" not in st else ""
+
+    outcome = s.wait("the stack to land, be ejected or be held", settled)
+    s.note(f"outcome: {outcome}; status {s.mq_status(top)!r}; last bot comment {(s.bot_comments(top) or ['none'])[-1][:300]!r}")
+    time.sleep(6 * POLL)  # a landing already under way must have finished
+    if master_sha() == s.start_sha:
+        s.note("master unchanged")
+        return
+    s.assert_landed(*prs)
+    s.assert_tree_tested()
+    has_late = bool(run("gh", "api", f"repos/{REPO}/contents/{late}", check=False).startswith('{"name"'))
+    s.note(f"late commit on master: {has_late}")
+
+
+def n_one_culprit_of_three(s: Scenario) -> Iterator[None]:
+    p1, bad, p3 = s.make_pr("a", f(s, "a")), s.make_pr("bad", {"FAIL_IN_QUEUE": "x\n"}), s.make_pr("c", f(s, "c"))
+    yield
+    s.label(p1, bad, p3)
+    body = s.wait_ejected(bad)
+    check("[lint](" in body, f"eject comment does not name the failed job lint: {body[:400]}")
+    s.wait_merged(p1, p3)
+    s.assert_landed(p1, p3)
+    s.assert_tree_tested()
+
+
+def o_parallel_batch_after_failure(s: Scenario) -> Iterator[None]:
+    bad = s.make_pr("bad", {"LATE_FAIL_IN_QUEUE": "x\n", **slow(s, 150)})
+    good = s.make_pr("good", f(s, "good"))
+    yield
+    s.label(bad)
+    s.wait_building()
+    time.sleep(70)  # past the 1 min join window, so good forms its own batch
+    s.label(good)
+    s.wait("a second batch building beside the first", lambda: len({r["head_branch"] for r in s.queue_runs()}) > 1)
+    check(not s.bot_comments(bad), "the first batch had already failed when the second started")
+    s.wait_ejected(bad)
+    s.wait_merged(good)
+    s.assert_landed(good)
+    s.assert_tree_tested()
+
+
+def p_restarts(s: Scenario) -> Iterator[None]:
+    prs = [s.make_pr(k, {**f(s, k), **(slow(s, 45) if k == "a" else {})}) for k in "abcde"]
+    yield
+    s.label(*prs)
+    s.wait_building()
+    run("ssh", HOST, f"docker restart -t 5 {CONTAINER}")
+    s.note("queue restarted mid-batch")
+    deadline = time.time() + LAND_TIMEOUT
+    while not (landed := [p.number for p in prs if s.pull(p)["merged"]]):
+        check(time.time() < deadline, "nothing landed after the restart")
+        time.sleep(0.5)
+    run("ssh", HOST, f"docker kill {CONTAINER} && docker start {CONTAINER}")
+    still = [p.number for p in prs if not s.pull(p)["merged"]]
+    s.note(f"queue killed mid-landing after {landed}; open when it came back: {still}")
+    check(bool(still), "every PR had landed before the kill: not a mid-landing restart")
+    s.wait_merged(*prs)
+    s.assert_landed(*prs)
+    s.assert_tree_tested()
+
+
+def q_label_removed_and_closed(s: Scenario) -> Iterator[None]:
+    keep, unlabelled, closed = s.make_pr("keep", {**f(s, "keep"), **slow(s, 60)}), s.make_pr("unlabelled", f(s, "unlabelled")), s.make_pr("closed", f(s, "closed"))
+    yield
+    s.label(keep, unlabelled, closed)
+    s.wait_building()
+    s.wait("all three in the build", lambda: all("esting" in s.mq_status(p) or "batch" in s.mq_status(p) for p in (keep, unlabelled, closed)))
+    api(f"repos/{REPO}/issues/{unlabelled.number}/labels/{LABEL}", "DELETE")
+    api(f"repos/{REPO}/pulls/{closed.number}", "PATCH", {"state": "closed"})
+    s.note(f"unlabelled #{unlabelled.number}, closed #{closed.number} mid-batch")
+    s.wait_merged(keep)
+    s.assert_landed(keep)
+    s.assert_tree_tested()
+
+
+def r_fixed_after_ejection(s: Scenario) -> Iterator[None]:
+    pr = s.make_pr("a", {**f(s, "a"), "FAIL_IN_QUEUE": "x\n"})
+    yield
+    s.label(pr)
+    s.wait_ejected(pr)
+    git("checkout", "-q", pr.branch)
+    git("rm", "-q", "FAIL_IN_QUEUE")
+    s.push_more(pr, {}, "fix: drop the failure")
+    s.label(pr)
+    s.wait_merged(pr)
+    s.assert_landed(pr)
+    s.assert_tree_tested()
 
 
 SCENARIOS = {
-    "a": a_single,
-    "b": b_batch_of_two,
-    "c": c_stack_of_three,
-    "d": d_conflict,
-    "e": e_failing_check,
-    "f": f_push_mid_batch,
-    "g": g_workflow_change,
-    "h": h_unresolved_thread,
-    "i": i_stack_and_followers,
+    fn.__name__[0]: fn
+    for fn in (
+        a_single, b_batch_of_two, c_stack_of_three, d_conflict, e_failing_check, f_push_mid_batch,
+        g_workflow_change, h_unresolved_thread, i_stack_and_followers, j_stack_with_master_merges,
+        k_master_moves_mid_stack, l_stack_middle_fails, m_lower_member_pushed, n_one_culprit_of_three,
+        o_parallel_batch_after_failure, p_restarts, q_label_removed_and_closed, r_fixed_after_ejection,
+    )
 }
 
 
@@ -375,39 +572,46 @@ def prepare_clone() -> None:
     git("fetch", "-q", "--prune", "origin")
 
 
-def wait_idle() -> None:
-    """No labelled PR is left from an earlier run before a scenario starts."""
-    for pr in json.loads(run("gh", "pr", "list", "-R", REPO, "--label", LABEL, "--json", "number")):
-        api(f"repos/{REPO}/issues/{pr['number']}/labels/{LABEL}", "DELETE", check=False)
+def close_leftovers() -> None:
+    """Close every open PR, so an aborted earlier run leaves nothing in the queue."""
+    for pr in json.loads(run("gh", "pr", "list", "-R", REPO, "-L", "200", "--json", "number,headRefName")):
+        run("gh", "pr", "close", str(pr["number"]), "-R", REPO, "--delete-branch")
 
 
 def main(names: list[str]) -> int:
     prepare_clone()
+    close_leftovers()
+    runs: list[tuple[Scenario, Iterator[None]]] = []
     results = []
-    for key in names or list(SCENARIOS):
-        fn = SCENARIOS[key]
-        s = Scenario(f"{key}-{fn.__name__.split('_', 1)[1].replace('_', '-')}")
-        print(f"== {s.name}", flush=True)
-        wait_idle()
-        git("fetch", "-q", "--prune", "origin")
-        s.start_sha = master_sha()
-        s.start_time = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 5))
-        t0 = time.time()
-        try:
-            fn(s)
-            verdict = "PASS"
-        except Failed as e:
-            verdict = f"FAIL: {e}"
-        except Exception:
-            verdict = "ERROR: " + traceback.format_exc(limit=3)
-        finally:
+    try:
+        for key in names or list(SCENARIOS):
+            fn = SCENARIOS[key]
+            s = Scenario(f"{key}-{fn.__name__.split('_', 1)[1].replace('_', '-')}")
+            print(f"== {s.name}: opening PRs", flush=True)
+            git("fetch", "-q", "--prune", "origin")
+            steps = fn(s)
+            runs.append((s, steps))
+            next(steps)
+        for s, steps in runs:
+            print(f"== {s.name}", flush=True)
+            t0 = time.time()
             try:
-                s.cleanup()
-            except Exception as e:
-                print(f"    cleanup failed: {e}", flush=True)
-        line = f"{s.name}: {verdict} ({time.time() - t0:.0f}s)"
-        print(line, flush=True)
-        results.append(line)
+                s.wait_green()
+                s.start_sha = master_sha()
+                s.start_time = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                next(steps, None)
+                verdict = "PASS"
+            except Failed as e:
+                verdict = f"FAIL: {e}"
+            except Exception:
+                verdict = "ERROR: " + traceback.format_exc()
+            s.cleanup()
+            line = f"{s.name}: {verdict} ({time.time() - t0:.0f}s) PRs " + " ".join(f"#{p.number}" for p in s.prs)
+            print(line, flush=True)
+            results.append(line)
+    finally:
+        for s, _ in runs[len(results):]:
+            s.cleanup()
     print("\n== summary")
     print("\n".join(results))
     return 0 if all(": PASS" in r for r in results) else 1

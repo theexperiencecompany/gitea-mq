@@ -42,6 +42,24 @@ def ensure_content() -> None:
     run("git", "push", "-q", f"https://github.com/{REPO}.git", TRUNK, cwd=seed)
 
 
+def sync_content() -> None:
+    """Bring master's copy of sandbox/repo up to date, through an admin-merged PR once rulesets exist."""
+    clone = WORK / "setup"
+    shutil.rmtree(clone, ignore_errors=True)
+    run("gh", "repo", "clone", REPO, str(clone), "--", "-q")
+    shutil.copytree(HERE / "repo", clone, dirs_exist_ok=True)
+    run("git", "add", "-A", cwd=clone)
+    if not run("git", "status", "--porcelain", cwd=clone):
+        return
+    branch, title = "sbx/setup", "ci: sync the sandbox workflow"
+    run("git", "checkout", "-qB", branch, cwd=clone)
+    run("git", "commit", "-qm", title, cwd=clone)
+    run("git", "push", "-qf", "origin", branch, cwd=clone)
+    run("gh", "pr", "create", "--base", TRUNK, "--head", branch, "--title", title, "--body", "sandbox/setup.py", cwd=clone)
+    run("gh", "pr", "merge", branch, "--squash", "--admin", "--delete-branch", cwd=clone)
+    print("workflow synced to master")
+
+
 def sync_rulesets(app_id: int) -> None:
     existing = {r["name"]: r["id"] for r in api(f"repos/{REPO}/rulesets")}
     for summary in api(f"repos/{GAIA}/rulesets"):
@@ -61,6 +79,7 @@ if __name__ == "__main__":
     ensure_repo()
     api(f"repos/{REPO}", "PATCH", SETTINGS)
     ensure_content()
+    sync_content()
     run("gh", "label", "create", LABEL, "-R", REPO, "--force", "--color", "0e8a16")
     if not APP_JSON.exists():
         sys.exit("repo ready, rulesets NOT synced: run sandbox/create-app.py, install the App, then rerun this")

@@ -12,9 +12,8 @@ import sys
 import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from sandboxlib import HERE, REPO, sandbox_app  # noqa: E402
+from sandboxlib import HERE, HOST, REPO, sandbox_app  # noqa: E402
 
-HOST = "gaia-home-server"
 REMOTE_DIR = "gitea-mq-sandbox"
 PROD = ("rex-oracle", "/opt/gitea-mq/.env")
 # Behaviour settings copied from production. Anything else production sets is

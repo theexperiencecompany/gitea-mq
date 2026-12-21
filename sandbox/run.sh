@@ -8,8 +8,8 @@ image="$1"; shift
 python3 -I "$here/setup.py"
 python3 -I "$here/deploy.py" "$image"
 status=0
-python3 -I "$here/scenarios.py" "$@" || status=$?
-ssh gaia-home-server 'cd ~/gitea-mq-sandbox && docker compose logs --no-color gitea-mq' > "$HOME/.cache/gaia-mq-sandbox/last-run.log" 2>&1 || true
-ssh gaia-home-server 'cd ~/gitea-mq-sandbox && IMAGE=unused docker compose stop -t 5' >/dev/null 2>&1 || true
+python3 -u -I "$here/scenarios.py" "$@" || status=$?
+ssh gaia-home-server 'docker logs gitea-mq-sandbox-gitea-mq-1 2>&1' > "$HOME/.cache/gaia-mq-sandbox/last-run.log"
+ssh gaia-home-server 'cd ~/gitea-mq-sandbox && IMAGE=unused docker compose stop -t 5' >/dev/null 2>&1
 echo "queue log: ~/.cache/gaia-mq-sandbox/last-run.log"
 exit "$status"
