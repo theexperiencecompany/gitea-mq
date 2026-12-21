@@ -140,6 +140,9 @@ class Scenario:
     def wait_building(self) -> None:
         self.wait("a queue build to start", self.queue_runs)
 
+    def wait_in_batch(self, *prs: PR) -> None:
+        self.wait("all in one batch", lambda: all("esting" in (st := self.mq_status(p)) or "batch" in st for p in prs))
+
     def move_master(self, pr: PR) -> None:
         run("gh", "pr", "merge", str(pr.number), "-R", REPO, "--squash", "--admin")
         git("fetch", "-q", "origin")
@@ -543,7 +546,7 @@ def q_label_removed_and_closed(s: Scenario) -> Iterator[None]:
     yield
     s.label(keep, unlabelled, closed)
     s.wait_building()
-    s.wait("all three in the build", lambda: all("esting" in s.mq_status(p) or "batch" in s.mq_status(p) for p in (keep, unlabelled, closed)))
+    s.wait_in_batch(keep, unlabelled, closed)
     api(f"repos/{REPO}/issues/{unlabelled.number}/labels/{LABEL}", "DELETE")
     api(f"repos/{REPO}/pulls/{closed.number}", "PATCH", {"state": "closed"})
     s.note(f"unlabelled #{unlabelled.number}, closed #{closed.number} mid-batch")
@@ -566,7 +569,7 @@ def r_fixed_after_ejection(s: Scenario) -> Iterator[None]:
     s.assert_tree_tested()
 
 
-def s_stack_unresolved_thread(s: Scenario) -> Iterator[None]:
+def hs_stack_unresolved_thread(s: Scenario) -> Iterator[None]:
     prs = stack(s, 2)
     open_thread(s, prs[0])
     yield
@@ -574,14 +577,58 @@ def s_stack_unresolved_thread(s: Scenario) -> Iterator[None]:
     assert_thread_blocks(s, prs)
 
 
+def h2_thread_mid_batch(s: Scenario) -> Iterator[None]:
+    mate, bad = s.make_pr("mate", {**f(s, "mate"), **slow(s, 60)}), s.make_pr("bad", f(s, "bad"))
+    yield
+    s.label(mate, bad)
+    s.wait_building()
+    s.wait_in_batch(mate, bad)
+    open_thread(s, bad)
+    body = s.wait_ejected(bad)
+    check("unresolved review thread" in body, f"the reason does not name the unresolved thread: {body[:400]}")
+    s.wait_merged(mate)
+    s.assert_landed(mate)
+    s.assert_tree_tested()
+
+
+def h3_stack_thread_mid_batch(s: Scenario) -> Iterator[None]:
+    prs = stack(s, 3, {1: slow(s, 60)})
+    yield
+    s.label(prs[-1])
+    s.wait_building()
+    open_thread(s, prs[0])
+    assert_thread_blocks(s, prs)
+
+
+def s_check_rerun_mid_batch(s: Scenario) -> Iterator[None]:
+    """The PR's own CI is re-run mid-batch and outlasts the batch: landing waits for it."""
+    pr = s.make_pr("a", {**f(s, "a"), **slow(s, 60)})
+    yield
+    head = s.pull(pr)["head"]["sha"]
+    own = api(f"repos/{REPO}/actions/runs?event=pull_request&head_sha={head}")["workflow_runs"][0]
+    s.label(pr)
+    s.wait_building()
+    run("gh", "run", "rerun", str(own["id"]), "-R", REPO)
+    s.note(f"re-ran CI {own['id']} on #{pr.number}'s head mid-batch")
+    s.wait_merged(pr)
+    again = api(f"repos/{REPO}/actions/runs/{own['id']}")
+    batch = s.queue_runs()[0]
+    merged_at = s.pull(pr)["merged_at"]
+    s.note(f"batch build done {batch['updated_at']}, re-run {again['status']}/{again['conclusion']} {again['updated_at']}, merged {merged_at}")
+    check(again["status"] == "completed" and again["updated_at"] <= merged_at, "landed before the re-run required check finished")
+    check(batch["updated_at"] < again["updated_at"], "the re-run finished before the batch did: landing had nothing to wait for")
+    s.assert_landed(pr)
+    s.assert_tree_tested()
+
+
 SCENARIOS = {
-    fn.__name__[0]: fn
+    fn.__name__.split("_")[0]: fn
     for fn in (
         a_single, b_batch_of_two, c_stack_of_three, d_conflict, e_failing_check, f_push_mid_batch,
         g_workflow_change, h_unresolved_thread, i_stack_and_followers, j_stack_with_master_merges,
         k_master_moves_mid_stack, l_stack_middle_fails, m_lower_member_pushed, n_one_culprit_of_three,
         o_parallel_batch_after_failure, p_restarts, q_label_removed_and_closed, r_fixed_after_ejection,
-        s_stack_unresolved_thread,
+        hs_stack_unresolved_thread, h2_thread_mid_batch, h3_stack_thread_mid_batch, s_check_rerun_mid_batch,
     )
 }
 
