@@ -43,9 +43,9 @@ No database migration is involved; state stays in Postgres.
 `gaia-home-server` (`~/gitea-mq-sandbox`, fresh Postgres, production's queue
 settings read live from `rex-oracle`, polling every 15 s) against
 `theexperiencecompany/gaia-mq-sandbox`, whose rulesets are re-copied from gaia.
-It drives scenarios a–i (single PR, batch of two, stack of three, conflict,
-fail-fast eject, push mid-batch, workflow change, unresolved thread, stack plus
-followers) and asserts what GitHub shows. Deploy only on all PASS. The queue
+It drives scenarios a–r of `sandbox/scenarios.py` (plain batches, stacks,
+conflicts, red checks, pushes and master moves mid-batch, restarts, removals)
+and asserts what GitHub shows. Deploy only on all PASS. The queue
 uses its own App, `gaia-merge-queue-sandbox` (once: `python3 -I sandbox/create-app.py`,
 then install it on the sandbox repo only): an instance manages every repo its
 App is installed on and repoints that App's webhook, so never give it the production App.

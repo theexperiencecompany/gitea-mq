@@ -67,9 +67,10 @@ class Scenario:
     def branch(self, key: str) -> str:
         return f"sbx/{RUN_ID}/{self.name}/{key}"
 
-    def make_pr(self, key: str, files: dict[str, str], base: str = TRUNK, title: str = "") -> PR:
+    def make_pr(self, key: str, files: dict[str, str], base: str = TRUNK, title: str = "", at: str = "") -> PR:
+        """Open a PR of one commit adding files, branched from at (default: the head of base)."""
         br = self.branch(key)
-        git("checkout", "-q", "-B", br, f"origin/{base}")
+        git("checkout", "-q", "-B", br, at or f"origin/{base}")
         for path, content in files.items():
             p = CLONE / path
             p.parent.mkdir(parents=True, exist_ok=True)
@@ -132,7 +133,8 @@ class Scenario:
             ok = {r["name"] for r in runs if r["conclusion"] == "success"}
             return {"quality-gate", "Validate PR Title"} <= ok
 
-        todo = [p for p in self.prs if self.pull(p)["state"] == "open"]
+        # GitHub starts no CI on a PR that conflicts with its base.
+        todo = [p for p in self.prs if (d := self.pull(p))["state"] == "open" and d["mergeable"] is not False]
         self.wait("the PRs' own checks", lambda: all(green(p) for p in todo))
 
     def wait_building(self) -> None:
@@ -304,15 +306,20 @@ def c_stack_of_three(s: Scenario) -> Iterator[None]:
 
 
 def d_conflict(s: Scenario) -> Iterator[None]:
+    """One PR opened in conflict (GitHub starts no CI on it), one green before master conflicted."""
     path = f"conflict/{RUN_ID}.txt"
-    seed = s.make_pr("seed", {path: "base\n"})
-    s.move_master(seed)
-    mine = s.make_pr("mine", {path: "mine\n"})
-    theirs = s.make_pr("theirs", {path: "theirs\n"})
-    s.move_master(theirs)
+    s.move_master(s.make_pr("seed", {path: "base\n"}))
+    old = git("rev-parse", f"origin/{TRUNK}")
+    green = s.make_pr("green", {path: "green\n"})
+    s.wait_green()
+    s.move_master(s.make_pr("theirs", {path: "theirs\n"}))
+    born = s.make_pr("born-conflicting", {path: "born\n"}, at=old)
     yield
-    s.label(mine)
-    s.wait_hold(mine, "conflicts with master")
+    s.label(born)
+    s.wait_hold(born, f"#{born.number} conflicts with master")
+    s.label(green)
+    body = s.wait_ejected(green)
+    check("Merge conflict with target branch" in body, f"the reason does not name the conflict: {body[:400]}")
     s.assert_master_unchanged()
 
 
@@ -359,30 +366,36 @@ def g_workflow_change(s: Scenario) -> Iterator[None]:
     s.assert_tree_tested()
 
 
-def h_unresolved_thread(s: Scenario) -> Iterator[None]:
-    pr = s.make_pr("a", f(s, "a"))
-    d = s.pull(pr)
+def open_thread(s: Scenario, pr: PR) -> None:
+    path = run("gh", "pr", "diff", str(pr.number), "-R", REPO, "--name-only").splitlines()[0]
     api(f"repos/{REPO}/pulls/{pr.number}/comments", "POST", {
-        "body": "unresolved sandbox thread", "commit_id": d["head"]["sha"],
-        "path": next(iter(f(s, "a"))), "line": 1, "side": "RIGHT",
+        "body": "unresolved sandbox thread", "commit_id": s.pull(pr)["head"]["sha"], "path": path, "line": 1, "side": "RIGHT",
     })
     s.note(f"opened a review thread on #{pr.number}")
+
+
+def assert_thread_blocks(s: Scenario, prs: list[PR]) -> None:
+    """The queue names the unresolved thread on the last PR, and nothing lands."""
+
+    def reason() -> str:
+        landed = [p.number for p in prs if s.pull(p)["merged"]]
+        check(not landed, f"{landed} landed with an unresolved review thread")
+        st = s.mq_status(prs[-1])
+        ejected = [c for c in s.bot_comments(prs[-1]) if c.startswith(("❌", "⚠️"))]
+        return ejected[-1] if ejected else st if "unresolved" in st else ""
+
+    got = s.wait(f"a block reason on #{prs[-1].number}", reason)
+    s.note(f"#{prs[-1].number}: {got[:300]!r}")
+    check("unresolved review thread" in got, f"the reason does not name the unresolved thread: {got[:400]}")
+    s.assert_master_unchanged()
+
+
+def h_unresolved_thread(s: Scenario) -> Iterator[None]:
+    pr = s.make_pr("a", f(s, "a"))
+    open_thread(s, pr)
     yield
     s.label(pr)
-
-    def reason():
-        st = s.mq_status(pr)
-        if "unresolved" in st.lower():
-            return f"status {st}"
-        ejected = [c for c in s.bot_comments(pr) if c.startswith(("❌", "⚠️"))]
-        if ejected:
-            return f"comment {ejected[-1]}"
-        return ""
-
-    got = s.wait(f"a block reason on #{pr.number}", reason)
-    s.note(f"#{pr.number}: {got.splitlines()[0][:200]}")
-    check("unresolved review thread" in got.lower(), f"the reason does not name the unresolved thread: {got[:400]}")
-    s.assert_master_unchanged()
+    assert_thread_blocks(s, [pr])
 
 
 def i_stack_and_followers(s: Scenario) -> Iterator[None]:
@@ -553,6 +566,14 @@ def r_fixed_after_ejection(s: Scenario) -> Iterator[None]:
     s.assert_tree_tested()
 
 
+def s_stack_unresolved_thread(s: Scenario) -> Iterator[None]:
+    prs = stack(s, 2)
+    open_thread(s, prs[0])
+    yield
+    s.label(prs[-1])
+    assert_thread_blocks(s, prs)
+
+
 SCENARIOS = {
     fn.__name__[0]: fn
     for fn in (
@@ -560,6 +581,7 @@ SCENARIOS = {
         g_workflow_change, h_unresolved_thread, i_stack_and_followers, j_stack_with_master_merges,
         k_master_moves_mid_stack, l_stack_middle_fails, m_lower_member_pushed, n_one_culprit_of_three,
         o_parallel_batch_after_failure, p_restarts, q_label_removed_and_closed, r_fixed_after_ejection,
+        s_stack_unresolved_thread,
     )
 }
 
