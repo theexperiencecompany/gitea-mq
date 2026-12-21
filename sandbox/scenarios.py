@@ -129,13 +129,16 @@ class Scenario:
         """Every open PR of the scenario has its own required checks green, so labelling acts at once."""
 
         def green(pr: PR) -> bool:
-            runs = api(f"repos/{REPO}/commits/{self.pull(pr)['head']['sha']}/check-runs?per_page=100")["check_runs"]
+            d = self.pull(pr)
+            # GitHub starts no CI on a PR that conflicts with its base, and
+            # computes mergeable only once asked, so read it on every poll.
+            if d["state"] == "closed" or d["mergeable"] is False:
+                return True
+            runs = api(f"repos/{REPO}/commits/{d['head']['sha']}/check-runs?per_page=100")["check_runs"]
             ok = {r["name"] for r in runs if r["conclusion"] == "success"}
             return {"quality-gate", "Validate PR Title"} <= ok
 
-        # GitHub starts no CI on a PR that conflicts with its base.
-        todo = [p for p in self.prs if (d := self.pull(p))["state"] == "open" and d["mergeable"] is not False]
-        self.wait("the PRs' own checks", lambda: all(green(p) for p in todo))
+        self.wait("the PRs' own checks", lambda: all(green(p) for p in self.prs))
 
     def wait_building(self) -> None:
         self.wait("a queue build to start", self.queue_runs)
@@ -322,7 +325,9 @@ def d_conflict(s: Scenario) -> Iterator[None]:
     s.wait_hold(born, f"#{born.number} conflicts with master")
     s.label(green)
     body = s.wait_ejected(green)
-    check("Merge conflict with target branch" in body, f"the reason does not name the conflict: {body[:400]}")
+    # cd798f5 and 27424ec word it the first way, f59278f the second.
+    named = "Merge conflict with target branch" in body or f"#{green.number}: has merge conflicts" in body
+    check(named, f"the reason does not name the conflict: {body[:400]}")
     s.assert_master_unchanged()
 
 
