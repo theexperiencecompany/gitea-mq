@@ -469,23 +469,18 @@ func (e *Engine) Build(ctx context.Context, b *pg.Batch) error {
 	b.TestingStartedAt = pgtype.Timestamptz{Time: time.Now(), Valid: true}
 	first := b.Builds == 0
 	b.Builds++
-	if err := e.Queue.SaveBatch(ctx, b, b.EjectedIds...); err != nil {
+	if err := e.Queue.SaveBuild(ctx, b, surv, b.EjectedIds...); err != nil {
 		return err
 	}
 
-	// Route check events: every current entry carries the batch branch/sha.
-	// Clearing the check ledger comes last so a stale SaveCheckStatus that
-	// raced in before SetMergeBranch (still keyed on the old SHA) is wiped.
 	desc := fmt.Sprintf("Testing batch #%d (%d PRs)", b.ID, len(b.MemberIds))
 	for _, ent := range surv {
-		logutil.WarnIfErr(e.Queue.SetMergeBranch(ctx, e.RepoID, ent.PrNumber, branch, tip), "set merge branch failed", "pr", ent.PrNumber)
 		if first {
 			logutil.WarnIfErr(e.Forge.SetMQStatus(ctx, e.Owner, e.Repo, ent.PrHeadSha, forge.MQStatus{
 				State: pg.CheckStatePending, Description: desc, TargetURL: e.prURL(ent.PrNumber),
 			}), "set mq status failed", "pr", ent.PrNumber)
 		}
 	}
-	logutil.WarnIfErr(e.Queue.ClearCheckStatuses(ctx, b.CurrentIds), "clear check statuses failed", "batch", b.ID)
 
 	metrics.BatchBuilt(e.Forge.Kind(), e.Owner, e.Repo)
 	slog.Info("batch built", "batch", b.ID, "build", b.Builds, "sha", tip, "base", base,
@@ -654,12 +649,23 @@ func (e *Engine) HandlePass(ctx context.Context, b *pg.Batch) error {
 	if b.State != pg.BatchStateTesting {
 		return nil
 	}
-	if wait, err := e.awaitsPredecessor(ctx, b); err != nil || wait {
-		return err
+	if awaitsPredecessor(b) {
+		return nil
 	}
 	entries, err := e.Queue.GetEntriesByIDs(ctx, b.CurrentIds)
 	if err != nil {
 		return err
+	}
+	// A stack merge the forge still runs is past the point of return: nothing
+	// below may eject the stack or start another landing before it ends.
+	if len(entries) == 1 {
+		pending, err := e.stackMergePending(ctx, entries[0].PrNumber)
+		if err != nil {
+			return err
+		}
+		if pending {
+			return e.landStack(ctx, b, &entries[0], true)
+		}
 	}
 	// The fast-forward below skips the forge's dependency check.
 	held, err := e.holdBlocked(ctx, b, entries)
@@ -692,7 +698,7 @@ func (e *Engine) HandlePass(ctx context.Context, b *pg.Batch) error {
 			return err
 		}
 		if top {
-			return e.landStack(ctx, b, &entries[0])
+			return e.landStack(ctx, b, &entries[0], false)
 		}
 	}
 	if e.SquashEach {
@@ -804,6 +810,7 @@ func (e *Engine) landSquashEach(ctx context.Context, b *pg.Batch, entries []pg.Q
 
 	desc := fmt.Sprintf("Merged via batch #%d", b.ID)
 	var landed []int64
+	var build bool
 	for i := range entries {
 		ent := &entries[i]
 		pr, err := e.Forge.GetPR(ctx, e.Owner, e.Repo, ent.PrNumber)
@@ -832,18 +839,22 @@ func (e *Engine) landSquashEach(ctx context.Context, b *pg.Batch, entries []pg.Q
 		merge.SkipPendingMirroredChecks(ctx, e.Forge, e.Owner, e.Repo, ent.PrHeadSha)
 		b.LandedIds = append(b.LandedIds, ent.ID)
 		b.CurrentIds = slices.DeleteFunc(b.CurrentIds, func(id int64) bool { return id == ent.ID })
+		if len(b.CurrentIds) == 0 {
+			// Saved with the last PR: a batch left testing nothing is never
+			// looked at again, and no other batch forms behind it.
+			b.FfRetries = 0
+			build = popNext(b)
+		}
 		if err := e.Queue.SaveBatch(ctx, b, slices.Concat([]int64{ent.ID}, b.EjectedIds)...); err != nil {
 			return err
 		}
 		metrics.Dequeued(e.Forge.Kind(), e.Owner, e.Repo, ent, metrics.ReasonMerged)
 		landed = append(landed, ent.PrNumber)
 	}
-	b.FfRetries = 0
-	if err := e.verifyLandedTree(ctx, b, testedTree, landed); err != nil {
-		return err
-	}
 	slog.Info("batch landed", "batch", b.ID, "prs", landed, "via", "squash-each")
-	return e.next(ctx, b)
+	// The PRs are merged either way: a failed read must not stop the queue.
+	logutil.WarnIfErr(e.verifyLandedTree(ctx, b, testedTree, landed), "verify landed tree failed", "batch", b.ID)
+	return e.finish(ctx, b, build)
 }
 
 // verifyLandedTree checks, after squash merges, that the target's tree is
@@ -940,6 +951,22 @@ func (e *Engine) dropPushed(ctx context.Context, b *pg.Batch, ent *pg.QueueEntry
 	slog.Info("PR left the batch after a new push; it re-enters once its checks pass", "batch", b.ID, "pr", ent.PrNumber)
 }
 
+// requeuePushed ends the batch of a stack that did not merge because its top
+// got new commits; like any pushed PR it re-enters by itself. It reports false,
+// with nothing done, when the push is not the reason.
+func (e *Engine) requeuePushed(ctx context.Context, b *pg.Batch, ent *pg.QueueEntry) (bool, error) {
+	if !e.RequeueOnPush {
+		return false, nil
+	}
+	pushed, err := e.headMoved(ctx, ent)
+	if err != nil || !pushed {
+		return false, err
+	}
+	e.dropPushed(ctx, b, ent)
+	b.CurrentIds = nil
+	return true, e.next(ctx, b)
+}
+
 // stopSquashLanding ejects the PR whose merge the forge refused and sends the
 // members after it back to be retested on the target as it now stands.
 func (e *Engine) stopSquashLanding(ctx context.Context, b *pg.Batch, landed []int64, ent *pg.QueueEntry, rest []pg.QueueEntry, refused *forge.MergeRefusedError, pushed bool) error {
@@ -1025,24 +1052,27 @@ func (e *Engine) retryMoved(ctx context.Context, b *pg.Batch, when string) bool 
 // landStack lands a stack top through the forge's stack merge (GitHub
 // merge-async). A fast-forward would land the commits but leave every member
 // above the bottom open: their bases are stack branches, which never move.
-// The forge re-checks gitea-mq on every member, so all are set first.
-func (e *Engine) landStack(ctx context.Context, b *pg.Batch, ent *pg.QueueEntry) error {
-	// The forge merges onto the current target tip, which must be the tested one.
-	up, err := e.Forge.IsUpToDate(ctx, e.Owner, e.Repo, b.TargetBranch, b.BranchSha.String)
-	if err != nil {
-		return fmt.Errorf("check target tip of %s: %w", b.TargetBranch, err)
-	}
-	if !up && b.BaseSha.Valid {
-		// Built on an earlier batch that landed as the forge's own commits.
-		if up, err = e.baseLanded(ctx, b); err != nil {
-			return err
+// The forge re-checks gitea-mq on every member, so all are set first. With
+// requested, the merge was asked for before and is only waited for.
+func (e *Engine) landStack(ctx context.Context, b *pg.Batch, ent *pg.QueueEntry, requested bool) error {
+	if !requested {
+		// The forge merges onto the current target tip, which must be the tested one.
+		up, err := e.Forge.IsUpToDate(ctx, e.Owner, e.Repo, b.TargetBranch, b.BranchSha.String)
+		if err != nil {
+			return fmt.Errorf("check target tip of %s: %w", b.TargetBranch, err)
 		}
-	}
-	if !up {
-		if e.retryMoved(ctx, b, "before the stack merge") {
-			return e.rebuild(ctx, b)
+		if !up && b.BaseSha.Valid {
+			// Built on an earlier batch that landed as the forge's own commits.
+			if up, err = e.baseLanded(ctx, b); err != nil {
+				return err
+			}
 		}
-		return e.next(ctx, b)
+		if !up {
+			if e.retryMoved(ctx, b, "before the stack merge") {
+				return e.rebuild(ctx, b)
+			}
+			return e.next(ctx, b)
+		}
 	}
 	members, err := e.stackMembers(ctx, ent)
 	if err != nil {
@@ -1063,7 +1093,7 @@ func (e *Engine) landStack(ctx context.Context, b *pg.Batch, ent *pg.QueueEntry)
 	// The stack merge lands each member's current head, which must be what
 	// was tested: a member pushed without a restack is not in the build.
 	for _, m := range members {
-		if e.SquashEach {
+		if e.SquashEach || requested {
 			break
 		}
 		in, err := e.Forge.IsUpToDate(ctx, e.Owner, e.Repo, m.HeadSHA, b.BranchSha.String)
@@ -1090,17 +1120,22 @@ func (e *Engine) landStack(ctx context.Context, b *pg.Batch, ent *pg.QueueEntry)
 				"set mq status failed", "pr", head.prNumber)
 		}
 	}
-	setAll(forge.MQStatus{State: pg.CheckStateSuccess, Description: fmt.Sprintf("Merging stack via batch #%d", b.ID)})
-	// Lower members were never queued, so only the top has mirrored checks.
-	merge.SkipPendingMirroredChecks(ctx, e.Forge, e.Owner, e.Repo, ent.PrHeadSha)
+	if !requested {
+		setAll(forge.MQStatus{State: pg.CheckStateSuccess, Description: fmt.Sprintf("Merging stack via batch #%d", b.ID)})
+		// Lower members were never queued, so only the top has mirrored checks.
+		merge.SkipPendingMirroredChecks(ctx, e.Forge, e.Owner, e.Repo, ent.PrHeadSha)
 
-	if err := e.mergeStack(ctx, ent); err != nil {
-		setAll(forge.MQStatus{State: pg.CheckStateError, Description: "Stack merge failed"})
-		e.eject(ctx, b, ent, metrics.ReasonError, pg.CheckStateError, "Stack merge failed",
-			fmt.Sprintf("❌ Removed from merge queue: the forge refused to merge the stack.\n\n```\n%v\n```\n\n"+
-				"Check the required checks and rules of every PR in the stack, then re-schedule.", err))
-		b.CurrentIds = nil
-		return e.next(ctx, b)
+		if err := e.mergeStack(ctx, ent); err != nil {
+			if requeued, moveErr := e.requeuePushed(ctx, b, ent); requeued || moveErr != nil {
+				return moveErr
+			}
+			setAll(forge.MQStatus{State: pg.CheckStateError, Description: "Stack merge failed"})
+			e.eject(ctx, b, ent, metrics.ReasonError, pg.CheckStateError, "Stack merge failed",
+				fmt.Sprintf("❌ Removed from merge queue: the forge refused to merge the stack.\n\n```\n%v\n```\n\n"+
+					"Check the required checks and rules of every PR in the stack, then re-schedule.", err))
+			b.CurrentIds = nil
+			return e.next(ctx, b)
+		}
 	}
 	// The forge merges in the background and can still refuse a member, so
 	// the stack counts as landed only once every member reads as merged. The
@@ -1112,12 +1147,23 @@ func (e *Engine) landStack(ctx context.Context, b *pg.Batch, ent *pg.QueueEntry)
 	if len(w.open) > 0 {
 		slog.Error("batch stack merge not verified", "batch", b.ID, "pr", ent.PrNumber,
 			"open", stackNumbers(w.open), "waited", w.waited, "merge_result", w.result)
+		if w.result != nil && w.result.Status == forge.MergePending {
+			// It may still land. Giving the target to the next batch now would
+			// let it land on top of that one, a combination CI never ran.
+			slog.Warn("stack merge still running; the next poll looks again", "batch", b.ID, "pr", ent.PrNumber, "waited", w.waited)
+			return nil
+		}
 		// Only a definite failure with nothing merged may land another way;
 		// a pending merge could still run and land every member twice. In
 		// squash-each mode there is no other way: a fast-forward would land
 		// raw commits and leave the members closed.
 		if !e.SquashEach && w.result != nil && w.result.Status == forge.MergeFailed && len(w.open) == len(members) {
 			return e.landStackByFastForward(ctx, b, ent, members, setAll, w.result.Message)
+		}
+		if len(w.open) == len(members) {
+			if requeued, err := e.requeuePushed(ctx, b, ent); requeued || err != nil {
+				return err
+			}
 		}
 		setAll(forge.MQStatus{State: pg.CheckStateError, Description: "Stack merge did not complete"})
 		e.eject(ctx, b, ent, metrics.ReasonNotLanded, pg.CheckStateError, "Stack merge did not complete",
@@ -1136,11 +1182,23 @@ func (e *Engine) landStack(ctx context.Context, b *pg.Batch, ent *pg.QueueEntry)
 		"pr", ent.PrNumber, "members", stackNumbers(members), "squash", e.SquashEach)
 	metrics.Dequeued(e.Forge.Kind(), e.Owner, e.Repo, ent, metrics.ReasonMerged)
 	if e.SquashEach {
-		if err := e.verifyLandedTree(ctx, b, testedTree, stackNumbers(members)); err != nil {
-			return err
-		}
+		logutil.WarnIfErr(e.verifyLandedTree(ctx, b, testedTree, stackNumbers(members)), "verify landed tree failed", "batch", b.ID)
 	}
 	return e.finish(ctx, b, build)
+}
+
+// stackMergePending reports whether the forge is still running a stack merge
+// gitea-mq asked for.
+func (e *Engine) stackMergePending(ctx context.Context, top int64) (bool, error) {
+	r, ok := e.Forge.(forge.MergeResulter)
+	if !ok {
+		return false, nil
+	}
+	res, err := r.LastMergeResult(ctx, e.Owner, e.Repo, top)
+	if err != nil {
+		return false, fmt.Errorf("read stack merge of PR #%d: %w", top, err)
+	}
+	return res != nil && res.Status == forge.MergePending, nil
 }
 
 // mergeStack requests the forge's stack merge of ent's stack: in squash-each
@@ -1418,8 +1476,8 @@ func (e *Engine) HandleFail(ctx context.Context, b *pg.Batch, failedCheck, targe
 	if b.State != pg.BatchStateTesting {
 		return nil
 	}
-	if wait, err := e.awaitsPredecessor(ctx, b); err != nil || wait {
-		return err
+	if awaitsPredecessor(b) {
+		return nil
 	}
 	if len(b.CurrentIds) == 1 {
 		entries, _ := e.Queue.GetEntriesByIDs(ctx, b.CurrentIds)
@@ -1471,6 +1529,11 @@ func (e *Engine) HandleTimeout(ctx context.Context, targetBranch string, batchID
 	return e.HandleFail(ctx, b, "timeout", "")
 }
 
+// ErrStackMerging means a stack can't leave its batch yet: the forge still
+// runs the merge gitea-mq asked for. Releasing the target now would let that
+// merge land beneath the next batch, a combination CI never ran.
+var ErrStackMerging = errors.New("batch: the forge is still merging the stack")
+
 // OnMemberRemoved drops an entry from the live batch (push/close/retarget/
 // cancel). The caller is responsible for cancelling automerge / commenting on
 // the PR; this function only adjusts batch bookkeeping and rebuilds when the
@@ -1486,6 +1549,22 @@ func (e *Engine) OnMemberRemoved(ctx context.Context, targetBranch string, batch
 	}
 	id := entryID
 	wasCurrent := slices.Contains(b.CurrentIds, id)
+	// A stack always lands alone in its batch.
+	if wasCurrent && len(b.CurrentIds) == 1 {
+		entries, err := e.Queue.GetEntriesByIDs(ctx, b.CurrentIds)
+		if err != nil {
+			return err
+		}
+		if len(entries) == 1 {
+			merging, err := e.stackMergePending(ctx, entries[0].PrNumber)
+			if err != nil {
+				return err
+			}
+			if merging {
+				return ErrStackMerging
+			}
+		}
+	}
 	b.CurrentIds = slices.DeleteFunc(b.CurrentIds, func(v int64) bool { return v == id })
 	b.Pending = loadPending(b.Pending).drop(id).bytes()
 	b.EjectedIds = append(b.EjectedIds, id)
@@ -1543,17 +1622,10 @@ func (e *Engine) ReconcileLive(ctx context.Context) error {
 			unlock()
 			continue
 		}
-		switch b.State {
-		case pg.BatchStateForming:
+		if b.State == pg.BatchStateForming {
 			slog.Info("batch reconcile: rebuilding forming batch", "batch", b.ID)
 			if err := e.Build(ctx, b); err != nil {
 				slog.Warn("batch reconcile build failed", "batch", b.ID, "err", err)
-			}
-		case pg.BatchStateTesting:
-			entries, _ := e.Queue.GetEntriesByIDs(ctx, b.CurrentIds)
-			for _, ent := range entries {
-				logutil.WarnIfErr(e.Queue.SetMergeBranch(ctx, e.RepoID, ent.PrNumber,
-					b.BranchName.String, b.BranchSha.String), "set merge branch failed", "pr", ent.PrNumber)
 			}
 		}
 		unlock()

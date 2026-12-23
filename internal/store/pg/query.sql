@@ -131,7 +131,8 @@ VALUES ($1, $2, $3, $3, $4)
 RETURNING *;
 
 -- name: AppendBatchMembers :exec
-UPDATE batches SET member_ids = member_ids || @ids::bigint[], current_ids = current_ids || @ids::bigint[]
+-- The tested build does not hold the new members, so the batch must be rebuilt.
+UPDATE batches SET state = 'forming', member_ids = member_ids || @ids::bigint[], current_ids = current_ids || @ids::bigint[]
 WHERE id = @id AND state IN ('forming', 'testing');
 
 -- name: GetBatch :one

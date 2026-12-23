@@ -12,7 +12,6 @@ import (
 	"github.com/Mic92/gitea-mq/internal/store/pg"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // EnqueueResult describes what happened when enqueueing a PR.
@@ -22,13 +21,19 @@ type EnqueueResult struct {
 	Entry    pg.QueueEntry
 }
 
+// DB is what the service needs of a connection pool; *pgxpool.Pool has it.
+type DB interface {
+	pg.DBTX
+	Begin(ctx context.Context) (pgx.Tx, error)
+}
+
 // Service provides merge queue operations backed by the database.
 type Service struct {
-	pool *pgxpool.Pool
+	pool DB
 }
 
 // NewService creates a new queue service.
-func NewService(pool *pgxpool.Pool) *Service {
+func NewService(pool DB) *Service {
 	return &Service{pool: pool}
 }
 

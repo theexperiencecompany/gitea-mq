@@ -197,6 +197,34 @@ func (s *Service) SaveBatch(ctx context.Context, b *pg.Batch, removeEntries ...i
 	})
 }
 
+// SaveBuild persists b as testing a new build. In one transaction it also
+// deletes removeEntries, routes every current entry to the build's branch and
+// SHA, and clears their recorded checks: results of the previous build must
+// never be readable once the batch says it tests this one.
+func (s *Service) SaveBuild(ctx context.Context, b *pg.Batch, current []pg.QueueEntry, removeEntries ...int64) error {
+	return s.withTx(ctx, func(q *pg.Queries) error {
+		if len(removeEntries) > 0 {
+			if err := q.DeleteEntriesByIDs(ctx, removeEntries); err != nil {
+				return fmt.Errorf("delete entries: %w", err)
+			}
+		}
+		if err := saveBatch(ctx, q, b); err != nil {
+			return err
+		}
+		for i := range current {
+			if err := q.UpdateEntryMergeBranch(ctx, pg.UpdateEntryMergeBranchParams{
+				RepoID: b.RepoID, PrNumber: current[i].PrNumber, MergeBranchName: b.BranchName, MergeBranchSha: b.BranchSha,
+			}); err != nil {
+				return fmt.Errorf("route PR #%d: %w", current[i].PrNumber, err)
+			}
+		}
+		if err := q.ClearCheckStatuses(ctx, b.CurrentIds); err != nil {
+			return fmt.Errorf("clear check statuses: %w", err)
+		}
+		return nil
+	})
+}
+
 func saveBatch(ctx context.Context, q *pg.Queries, b *pg.Batch) error {
 	pending := b.Pending
 	if len(pending) == 0 {
