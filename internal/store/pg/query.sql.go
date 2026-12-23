@@ -12,7 +12,7 @@ import (
 )
 
 const appendBatchMembers = `-- name: AppendBatchMembers :exec
-UPDATE batches SET member_ids = member_ids || $1::bigint[], current_ids = current_ids || $1::bigint[]
+UPDATE batches SET state = 'forming', member_ids = member_ids || $1::bigint[], current_ids = current_ids || $1::bigint[]
 WHERE id = $2 AND state IN ('forming', 'testing')
 `
 

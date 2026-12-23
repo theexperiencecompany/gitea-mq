@@ -427,19 +427,65 @@ func TestHandlePass_FailedStackMergeMemberNotInBuildEjects(t *testing.T) {
 }
 
 // A merge GitHub still reports pending may yet run; landing it a second way
-// could put every member on the target twice.
-func TestHandlePass_PendingStackMergeIsNotFastForwarded(t *testing.T) {
-	e, f, _, ctx := failedStackMerge(t, "")
+// could put every member on the target twice, and giving the target to the
+// next batch lets it land on top of that one, untested.
+func TestHandlePass_PendingStackMergeKeepsItsBatch(t *testing.T) {
+	e, f, svc, ctx := failedStackMerge(t, "")
 	e.StackMergedPollAttempts = 3
+	if _, err := svc.Enqueue(ctx, e.RepoID, 11, "sha11", "main", false, "", ""); err != nil {
+		t.Fatal(err)
+	}
 
 	b, _ := e.FormAndBuild(ctx, "main")
-	if err := e.HandlePass(ctx, b); err != nil {
-		t.Fatal(err)
+	for range 2 {
+		if err := e.HandlePass(ctx, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := len(f.CallsTo("MergePR")); n != 1 {
+		t.Fatalf("asked for the stack merge %d times", n)
 	}
 	if n := len(f.CallsTo("FastForward")); n != 0 {
 		t.Fatalf("FastForward called %d times while the forge merge is pending", n)
 	}
-	if cs := commentsTo(f, 10); len(cs) != 1 || !strings.Contains(cs[0], "pending") {
+	if cs := commentsTo(f, 10); len(cs) != 0 {
 		t.Fatalf("comments = %q", cs)
+	}
+	if ent, _ := svc.GetEntry(ctx, e.RepoID, 10); ent == nil {
+		t.Fatal("the stack left the queue while its merge is pending")
+	}
+	if live := mustLive(t, svc, ctx, e.RepoID); live.ID != b.ID {
+		t.Fatalf("live batch = %+v, want %d", live, b.ID)
+	}
+}
+
+// Leaving while GitHub merges the stack would give the target to the next
+// batch, and the stack would land beneath it, untested together.
+func TestOnMemberRemoved_StackStaysWhileTheForgeMergesIt(t *testing.T) {
+	e, f, svc, ctx := failedStackMerge(t, "")
+	e.StackMergedPollAttempts = 1
+	b, _ := e.FormAndBuild(ctx, "main")
+	if err := e.HandlePass(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	ent, err := svc.GetEntry(ctx, e.RepoID, 10)
+	if err != nil || ent == nil {
+		t.Fatalf("entry = %+v, %v", ent, err)
+	}
+	if err := e.OnMemberRemoved(ctx, "main", b.ID, ent.ID); !errors.Is(err, batch.ErrStackMerging) {
+		t.Fatalf("removed while the merge runs: %v", err)
+	}
+	if live := mustLive(t, svc, ctx, e.RepoID); live.ID != b.ID {
+		t.Fatalf("live batch = %+v", live)
+	}
+
+	f.LastMergeResultFn = func(context.Context, string, string, int64) (*forge.MergeResult, error) {
+		return &forge.MergeResult{Status: forge.MergeFailed, Message: "Head branch was modified"}, nil
+	}
+	if err := e.OnMemberRemoved(ctx, "main", b.ID, ent.ID); err != nil {
+		t.Fatal(err)
+	}
+	if left, _ := svc.GetEntry(ctx, e.RepoID, 10); left != nil {
+		t.Fatal("still queued after the merge ended")
 	}
 }

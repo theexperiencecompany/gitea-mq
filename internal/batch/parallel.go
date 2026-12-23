@@ -54,14 +54,16 @@ func (e *Engine) buildBase(ctx context.Context, b *pg.Batch) (ref, sha string, r
 	return p.BranchName.String, p.BranchSha.String, true, nil
 }
 
-// awaitsPredecessor reports whether b's verdict must wait for the batch it
-// is built on.
-func (e *Engine) awaitsPredecessor(ctx context.Context, b *pg.Batch) (bool, error) {
-	p, err := e.predecessor(ctx, b)
-	if p != nil {
-		slog.Debug("batch verdict waits for the batch it is built on", "batch", b.ID, "on", p.ID)
+// awaitsPredecessor reports whether b's verdict must wait: it is built on an
+// earlier batch and not promoted yet. That the earlier batch has finished is
+// not enough. Until promote has compared what landed with what b was tested
+// on, a red may be the earlier batch's fault and a green may hold a PR that
+// never landed.
+func awaitsPredecessor(b *pg.Batch) bool {
+	if b.BaseBatchID.Valid {
+		slog.Debug("batch verdict waits for the batch it is built on", "batch", b.ID, "on", b.BaseBatchID.Int64)
 	}
-	return p != nil, err
+	return b.BaseBatchID.Valid
 }
 
 // canFollow reports whether a new batch may be built on last: it is testing.

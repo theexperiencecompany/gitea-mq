@@ -125,6 +125,48 @@ func TestSquashEach_FailedStackMergeEjectsWithoutAFallback(t *testing.T) {
 	}
 }
 
+// A push to the top of a stack is a push, not a refused merge: it keeps its
+// merge intent, whether GitHub notices at the request or while merging.
+func TestSquashEach_PushedStackRequeues(t *testing.T) {
+	for _, when := range []string{"at the request", "while merging"} {
+		t.Run(when, func(t *testing.T) {
+			e, f, _, ctx := stackSquashSetup(t)
+			e.RequeueOnPush = true
+			if when == "while merging" {
+				f.refuse[30] = fmt.Errorf("Head branch was modified")
+			} else {
+				f.SquashMergeStackFn = func(context.Context, string, string, int64, string) error {
+					return &forge.MergeRefusedError{Number: 30, Status: 409, Message: "Head branch was modified"}
+				}
+			}
+			b, _ := e.FormAndBuild(ctx, "main")
+			getPR := f.GetPRFn
+			f.GetPRFn = func(ctx context.Context, o, r string, n int64) (*forge.PR, error) {
+				pr, err := getPR(ctx, o, r, n)
+				if err == nil && n == 30 {
+					pr.HeadSHA = "sha30b"
+				}
+				return pr, err
+			}
+			if err := e.HandlePass(ctx, b); err != nil {
+				t.Fatal(err)
+			}
+			if n := len(f.CallsTo("CancelAutoMerge")) + len(f.CallsTo("RemoveLabel")); n != 0 {
+				t.Fatal("the pushed stack lost its merge intent")
+			}
+			if cs := commentsTo(f.fakeForge, 30); len(cs) != 1 || !strings.Contains(cs[0], "New commits pushed") {
+				t.Fatalf("comments on #30 = %q", cs)
+			}
+			if ent, _ := e.Queue.GetEntry(ctx, e.RepoID, 30); ent != nil {
+				t.Fatal("the old commit is still queued")
+			}
+			if b.State != pg.BatchStateDone {
+				t.Fatalf("batch = %+v", b)
+			}
+		})
+	}
+}
+
 // Something else changed main while the stack merged: every member is told.
 func TestSquashEach_StackTreeMismatchIsReported(t *testing.T) {
 	e, f, _, ctx := stackSquashSetup(t)

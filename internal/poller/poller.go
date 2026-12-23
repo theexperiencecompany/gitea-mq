@@ -5,6 +5,7 @@ package poller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -733,18 +734,16 @@ func reconcileEntries(ctx context.Context, deps *Deps, result *PollResult, openP
 			if !c.when {
 				continue
 			}
+			matched = true
+			if !leaveBatch(ctx, deps, result, &entry) {
+				break
+			}
 			if err := removePR(ctx, deps, result, &entry, c.opts); err != nil {
 				result.Errors = append(result.Errors, fmt.Errorf("dequeue %s PR #%d: %w", c.opts.reason, entry.PrNumber, err))
 			}
-			matched = true
 			break
 		}
 		if matched {
-			if entry.ActiveBatchID.Valid && deps.Batch != nil {
-				if err := deps.Batch.OnMemberRemoved(ctx, entry.TargetBranch, entry.ActiveBatchID.Int64, entry.ID); err != nil {
-					result.Errors = append(result.Errors, fmt.Errorf("batch member removed PR #%d: %w", entry.PrNumber, err))
-				}
-			}
 			continue
 		}
 		if isOpen && holdIfBlocked(ctx, deps, result, &entry) {
@@ -759,6 +758,28 @@ func reconcileEntries(ctx context.Context, deps *Deps, result *PollResult, openP
 		handleSuccessTimeout(ctx, deps, result, &entry, pr)
 		handleTestingTimeout(ctx, deps, result, &entry)
 	}
+}
+
+// leaveBatch takes entry out of its live batch, which deletes the entry and
+// updates the batch in one transaction. Deleting the entry first would let a
+// green check land the rest of the batch without it, a combination CI never
+// ran. It reports whether the entry is out; if not, the next poll retries.
+func leaveBatch(ctx context.Context, deps *Deps, result *PollResult, entry *pg.QueueEntry) bool {
+	if !entry.ActiveBatchID.Valid || deps.Batch == nil {
+		return true
+	}
+	err := deps.Batch.OnMemberRemoved(ctx, entry.TargetBranch, entry.ActiveBatchID.Int64, entry.ID)
+	if err == nil {
+		return true
+	}
+	if errors.Is(err, batch.ErrStackMerging) {
+		slog.Info("PR stays in its batch until its stack merge ends", "pr", entry.PrNumber)
+		return false
+	}
+	result.Errors = append(result.Errors, fmt.Errorf("batch member removed PR #%d: %w", entry.PrNumber, err))
+	// The rebuild after the transaction may be what failed.
+	left, err := deps.Queue.GetEntry(ctx, deps.RepoID, entry.PrNumber)
+	return err == nil && (left == nil || left.ID != entry.ID)
 }
 
 // handleSuccessTimeout removes entries that reported success but were never
@@ -1128,6 +1149,9 @@ func holdIfBlocked(ctx context.Context, deps *Deps, result *PollResult, entry *p
 		return false
 	}
 
+	if !leaveBatch(ctx, deps, result, entry) {
+		return true
+	}
 	if err := removePR(ctx, deps, result, entry, removeOpts{
 		reason:   metrics.ReasonBlocked,
 		comment:  forge.BlockedComment(blockers, deps.Owner, deps.Repo),
@@ -1140,11 +1164,5 @@ func holdIfBlocked(ctx context.Context, deps *Deps, result *PollResult, entry *p
 	// removePR overwrote the earlier blocked status.
 	delete(deps.blockedStatus, entry.PrHeadSha)
 	markBlocked(ctx, deps, entry.PrNumber, entry.PrHeadSha, blockers)
-
-	if entry.ActiveBatchID.Valid && deps.Batch != nil {
-		if err := deps.Batch.OnMemberRemoved(ctx, entry.TargetBranch, entry.ActiveBatchID.Int64, entry.ID); err != nil {
-			result.Errors = append(result.Errors, fmt.Errorf("batch member removed PR #%d: %w", entry.PrNumber, err))
-		}
-	}
 	return true
 }
