@@ -489,3 +489,74 @@ func TestOnMemberRemoved_StackStaysWhileTheForgeMergesIt(t *testing.T) {
 		t.Fatal("still queued after the merge ended")
 	}
 }
+
+// A restart forgets the merge the forge is running; the batch does not. Without
+// that, the stack could leave and the next batch land above it, untested.
+func TestStackMerge_IsRememberedAcrossARestart(t *testing.T) {
+	e, _, svc, ctx := failedStackMerge(t, "")
+	e.StackMergedPollAttempts = 1
+	b, _ := e.FormAndBuild(ctx, "main")
+	if err := e.HandlePass(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	ent, err := svc.GetEntry(ctx, e.RepoID, 10)
+	if err != nil || ent == nil {
+		t.Fatalf("entry = %+v, %v", ent, err)
+	}
+
+	fresh := newFakeForge()
+	fresh.LastMergeResultFn = func(context.Context, string, string, int64) (*forge.MergeResult, error) {
+		return &forge.MergeResult{Status: forge.MergePending}, nil
+	}
+	again := &batch.Engine{Forge: fresh.MockForge, Queue: svc, Owner: e.Owner, Repo: e.Repo, RepoID: e.RepoID, StackMergedPollAttempts: 1}
+	if err := again.OnMemberRemoved(ctx, "main", b.ID, ent.ID); !errors.Is(err, batch.ErrStackMerging) {
+		t.Fatalf("left its batch while the merge runs: %v", err)
+	}
+	if cs := fresh.CallsTo("ResumeMerge"); len(cs) != 1 || cs[0].Args[3] != "merge-10" {
+		t.Fatalf("resumed %+v, want the merge the batch was saved with", cs)
+	}
+}
+
+// The process died between saving that it asks and hearing the answer: whether
+// the forge runs a merge is unknown, so the stack stays and it asks again.
+func TestStackMerge_AsksAgainWhenTheAnswerWasLost(t *testing.T) {
+	e, f, svc, ctx := failedStackMerge(t, "")
+	e.StackMergedPollAttempts = 1
+	b, _ := e.FormAndBuild(ctx, "main")
+	b.StackMerge.Valid = true
+	if err := svc.SaveBatch(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	ent, _ := svc.GetEntry(ctx, e.RepoID, 10)
+	if err := e.OnMemberRemoved(ctx, "main", b.ID, ent.ID); !errors.Is(err, batch.ErrStackMerging) {
+		t.Fatalf("left its batch though a merge may run: %v", err)
+	}
+	if err := e.HandlePass(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(f.CallsTo("MergePR")); n != 1 {
+		t.Fatalf("asked %d times", n)
+	}
+	if live := mustLive(t, svc, ctx, e.RepoID); live.StackMerge.String != "merge-10" {
+		t.Fatalf("saved merge = %+v", live.StackMerge)
+	}
+}
+
+// A check that turns red after the merge was asked for comes too late.
+func TestHandleFail_LeavesAStackTheForgeIsMerging(t *testing.T) {
+	e, f, svc, ctx := failedStackMerge(t, "")
+	e.StackMergedPollAttempts = 1
+	b, _ := e.FormAndBuild(ctx, "main")
+	if err := e.HandlePass(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.HandleFail(ctx, b, "ci", ""); err != nil {
+		t.Fatal(err)
+	}
+	if cs := commentsTo(f, 10); len(cs) != 0 {
+		t.Fatalf("ejected: %q", cs)
+	}
+	if live := mustLive(t, svc, ctx, e.RepoID); live.ID != b.ID {
+		t.Fatalf("live batch = %+v", live)
+	}
+}

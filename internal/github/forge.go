@@ -981,6 +981,16 @@ func (f *githubForge) mergeAsync(ctx context.Context, owner, name string, number
 	return resp.StatusCode, nil
 }
 
+func (f *githubForge) MergeID(owner, name string, number int64) string {
+	id, _ := f.asyncMerges.Load(asyncMergeKey(owner, name, number))
+	s, _ := id.(string)
+	return s
+}
+
+func (f *githubForge) ResumeMerge(owner, name string, number int64, id string) {
+	f.asyncMerges.Store(asyncMergeKey(owner, name, number), id)
+}
+
 // LastMergeResult reads GET merge-async/{uuid} for the last merge MergePR
 // requested for the PR in this process.
 func (f *githubForge) LastMergeResult(ctx context.Context, owner, name string, number int64) (*forge.MergeResult, error) {

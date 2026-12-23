@@ -334,6 +334,10 @@ type MergeResult struct {
 // gitea-mq requested for the PR; nil when none is known.
 type MergeResulter interface {
 	LastMergeResult(ctx context.Context, owner, name string, number int64) (*MergeResult, error)
+	// MergeID names the last merge requested for the PR, "" when none is known.
+	// ResumeMerge makes a merge an earlier process requested the last one.
+	MergeID(owner, name string, number int64) string
+	ResumeMerge(owner, name string, number int64, id string)
 }
 
 // CancelMergeIntent withdraws whatever signal put the PR into the queue:
