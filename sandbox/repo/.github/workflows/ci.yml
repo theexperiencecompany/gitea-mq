@@ -8,7 +8,7 @@
 #   FAIL_ON_RERUN       in the tree: a re-run of the PR's own CI fails at once
 #   LATE_FAIL_IN_QUEUE  in the tree: the slow lane fails after that sleep
 #   half/<any>/a and b  in the tree together: the lint lane fails, only on a queue build
-#   flaky/<any>         added by a batch: the lint lane fails on the batch's first build
+#   flaky/<any>         added by a batch: the lint lane fails until its PRs were tested alone
 # A dispatch with `only` is the queue testing one PR alone, on those checks.
 name: CI
 on:
@@ -57,8 +57,9 @@ jobs:
             fi
           done
           if [ "$GITHUB_EVENT_NAME" = push ] && [ -n "$(git diff --name-only --diff-filter=A origin/master...HEAD -- flaky/)" ]; then
-            builds=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?event=push&branch=$GITHUB_REF_NAME" --jq .total_count)
-            if [ "$builds" = 1 ]; then echo "::error file=flaky::bad luck"; exit 1; fi
+            since=$(date -u -d '-15 min' +%FT%TZ)
+            alone=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?event=workflow_dispatch&created=>=$since" --jq "[.workflow_runs[] | select(.head_branch | startswith(\"gitea-mq-alone/${GITHUB_REF_NAME##*/}-\"))] | length")
+            if [ "$alone" = 0 ]; then echo "::error file=flaky::bad luck"; exit 1; fi
           fi
           if [ -e FAIL_ON_RERUN ] && [ "$GITHUB_EVENT_NAME" = pull_request ] && [ "$GITHUB_RUN_ATTEMPT" -gt 1 ]; then
             echo "::error file=FAIL_ON_RERUN::this is a re-run"; exit 1
