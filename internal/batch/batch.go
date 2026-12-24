@@ -91,6 +91,9 @@ type Engine struct {
 	// RequeueOnPush keeps the merge intent of a PR whose head moved under
 	// a landing: it leaves the batch and re-enters at its new head.
 	RequeueOnPush bool
+	// BlameWorkflow is the CI workflow that tests one PR alone, on the checks
+	// that failed its batch (its base and only inputs); "" bisects instead.
+	BlameWorkflow string
 	// EjectHint is a line appended to every failed-check ejection comment,
 	// with {pr} replaced by the PR number (e.g. how to reproduce locally).
 	EjectHint string
@@ -314,6 +317,7 @@ func (e *Engine) joinable(b *pg.Batch) bool {
 	return b.State == pg.BatchStateTesting && b.TestingStartedAt.Valid &&
 		time.Since(b.TestingStartedAt.Time) < e.JoinWindow &&
 		len(loadPending(b.Pending)) == 0 && len(b.LandedIds) == 0 &&
+		!Blaming(b) && !loadBlame(b).Spent &&
 		len(b.CurrentIds)+len(b.EjectedIds) == len(b.MemberIds)
 }
 
@@ -1410,34 +1414,42 @@ const maxFindings = 5
 // else its output. Without any it names the check that decided the build.
 func (e *Engine) checkFailedComment(ctx context.Context, b *pg.Batch, pr int64, failedCheck, targetURL string) string {
 	checks := e.failedChecks(ctx, b)
+	if len(checks) > 0 {
+		return e.failedComment(checks, b.BranchSha.String, pr)
+	}
+	ref := failedCheck
+	if targetURL != "" {
+		ref = fmt.Sprintf("[%s](%s)", failedCheck, targetURL)
+	}
+	return "❌ Removed from merge queue: Check failed: " + ref + e.ejectHint(pr)
+}
+
+// failedComment names the jobs that failed on sha, with what they reported.
+func (e *Engine) failedComment(checks []forge.FailedCheck, sha string, pr int64) string {
 	var c strings.Builder
-	if len(checks) == 0 {
-		ref := failedCheck
-		if targetURL != "" {
-			ref = fmt.Sprintf("[%s](%s)", failedCheck, targetURL)
-		}
-		c.WriteString("❌ Removed from merge queue: Check failed: " + ref)
-	} else {
-		fmt.Fprintf(&c, "❌ Removed from merge queue: these jobs failed on `%s`:\n", b.BranchSha.String)
-		for _, fc := range checks {
-			fmt.Fprintf(&c, "\n- [%s](%s)", fc.Name, fc.URL)
-			if len(fc.Findings) == 0 {
-				if out := checkOutput(fc); out != "" {
-					c.WriteString(": " + out)
-				}
-			}
-			for _, f := range fc.Findings[:min(len(fc.Findings), maxFindings)] {
-				fmt.Fprintf(&c, "\n  - `%s`", f)
-			}
-			if more := len(fc.Findings) - maxFindings; more > 0 {
-				fmt.Fprintf(&c, "\n  - +%d more", more)
+	fmt.Fprintf(&c, "❌ Removed from merge queue: these jobs failed on `%s`:\n", sha)
+	for _, fc := range checks {
+		fmt.Fprintf(&c, "\n- [%s](%s)", fc.Name, fc.URL)
+		if len(fc.Findings) == 0 {
+			if out := checkOutput(fc); out != "" {
+				c.WriteString(": " + out)
 			}
 		}
+		for _, f := range fc.Findings[:min(len(fc.Findings), maxFindings)] {
+			fmt.Fprintf(&c, "\n  - `%s`", f)
+		}
+		if more := len(fc.Findings) - maxFindings; more > 0 {
+			fmt.Fprintf(&c, "\n  - +%d more", more)
+		}
 	}
-	if e.EjectHint != "" {
-		c.WriteString("\n\n" + strings.ReplaceAll(e.EjectHint, "{pr}", strconv.FormatInt(pr, 10)))
+	return c.String() + e.ejectHint(pr)
+}
+
+func (e *Engine) ejectHint(pr int64) string {
+	if e.EjectHint == "" {
+		return ""
 	}
-	return c.String()
+	return "\n\n" + strings.ReplaceAll(e.EjectHint, "{pr}", strconv.FormatInt(pr, 10))
 }
 
 // failedChecks returns the failed CI jobs of b's build for the eject comment:
@@ -1490,8 +1502,12 @@ func checkOutput(fc forge.FailedCheck) string {
 	return out
 }
 
-// HandleFail bisects: split current, push the second half, rebuild the first.
-// A failing singleton is ejected with the failed check attributed.
+// timeoutCheck stands for the failed check of a build whose CI never finished.
+const timeoutCheck = "timeout"
+
+// HandleFail finds the PR that broke b: each one is tested alone on what failed
+// (startBlame), else b is bisected. A failing singleton is ejected with the
+// failed check attributed.
 func (e *Engine) HandleFail(ctx context.Context, b *pg.Batch, failedCheck, targetURL string) error {
 	if b.State != pg.BatchStateTesting {
 		return nil
@@ -1515,6 +1531,15 @@ func (e *Engine) HandleFail(ctx context.Context, b *pg.Batch, failedCheck, targe
 		return e.next(ctx, b)
 	}
 
+	if started, err := e.startBlame(ctx, b, failedCheck); err != nil || started {
+		return err
+	}
+	slog.Info("batch failed", "batch", b.ID, "build", b.Builds, "failed_check", failedCheck)
+	return e.bisect(ctx, b)
+}
+
+// bisect splits current, pushes the second half and rebuilds the first.
+func (e *Engine) bisect(ctx context.Context, b *pg.Batch) error {
 	if e.BisectMaxSteps > 0 && int(b.Builds) >= e.BisectMaxSteps {
 		// Cap is on builds, not splits: drain pending too so next() finishes
 		// instead of popping another slice and rebuilding past the cap.
@@ -1537,8 +1562,7 @@ func (e *Engine) HandleFail(ctx context.Context, b *pg.Batch, failedCheck, targe
 	// Right-half members leave the branch; clear their routing so late events
 	// for this build's SHA cannot reach them.
 	logutil.WarnIfErr(e.Queue.ClearMergeBranch(ctx, right), "clear merge branch failed", "batch", b.ID)
-	slog.Info("batch bisecting", "batch", b.ID, "build", b.Builds,
-		"failed_check", failedCheck, "left", len(left), "right", len(right))
+	slog.Info("batch bisecting", "batch", b.ID, "build", b.Builds, "left", len(left), "right", len(right))
 	return e.rebuild(ctx, b)
 }
 
@@ -1548,10 +1572,10 @@ func (e *Engine) HandleFail(ctx context.Context, b *pg.Batch, failedCheck, targe
 func (e *Engine) HandleTimeout(ctx context.Context, targetBranch string, batchID int64) error {
 	defer e.lock(targetBranch)()
 	b, err := e.Queue.GetBatch(ctx, batchID)
-	if err != nil || b == nil || b.State != pg.BatchStateTesting || !TimedOut(b, e.CheckTimeout) {
+	if err != nil || b == nil || b.State != pg.BatchStateTesting || Blaming(b) || !TimedOut(b, e.CheckTimeout) {
 		return err
 	}
-	return e.HandleFail(ctx, b, "timeout", "")
+	return e.HandleFail(ctx, b, timeoutCheck, "")
 }
 
 // ErrStackMerging means a stack can't leave its batch yet: the forge still
@@ -1608,7 +1632,7 @@ func TimedOut(b *pg.Batch, timeout time.Duration) bool {
 		time.Since(b.TestingStartedAt.Time) > timeout
 }
 
-// LiveBranchNames returns the branch name of every live batch for the repo so
+// LiveBranchNames returns the branches of every live batch for the repo so
 // the orphan-branch reaper can spare them.
 func (e *Engine) LiveBranchNames(ctx context.Context) ([]string, error) {
 	bs, err := e.Queue.ListLiveBatches(ctx, e.RepoID)
@@ -1619,6 +1643,9 @@ func (e *Engine) LiveBranchNames(ctx context.Context) ([]string, error) {
 	for _, b := range bs {
 		if b.BranchName.Valid {
 			out = append(out, b.BranchName.String)
+		}
+		for _, run := range loadBlame(&b).Runs {
+			out = append(out, run.Branch)
 		}
 	}
 	return out, nil
@@ -1756,6 +1783,7 @@ func (e *Engine) stack(ctx context.Context, base string, heads []string, branch 
 // is picked up by ReconcileLive, and a concurrent HandleCheck drops on the
 // state guard) and then runs Build.
 func (e *Engine) rebuild(ctx context.Context, b *pg.Batch) error {
+	e.dropBlame(ctx, b)
 	b.State = pg.BatchStateForming
 	b.StackMerge = pgtype.Text{}
 	if err := e.Queue.SaveBatch(ctx, b, b.EjectedIds...); err != nil {
@@ -1806,6 +1834,7 @@ func (e *Engine) finish(ctx context.Context, b *pg.Batch, build bool) error {
 
 // next pops the pending stack and rebuilds, or finishes the batch.
 func (e *Engine) next(ctx context.Context, b *pg.Batch) error {
+	e.dropBlame(ctx, b)
 	build := popNext(b)
 	if err := e.Queue.SaveBatch(ctx, b, b.EjectedIds...); err != nil {
 		return err

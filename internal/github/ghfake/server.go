@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -75,6 +76,15 @@ type WorkflowRun struct {
 	HeadBranch string
 	HeadSHA    string
 	Status     string // queued, in_progress, completed
+	Conclusion string
+	// Jobs are the run's; a job's ID is its check run's.
+	Jobs []*CheckRun
+}
+
+// Dispatch records one POST /actions/workflows/{file}/dispatches.
+type Dispatch struct {
+	Workflow, Ref string
+	Inputs        map[string]string
 }
 
 type Ruleset struct {
@@ -124,6 +134,7 @@ type Repo struct {
 	// actions permission.
 	Runs             []*WorkflowRun
 	CancelledRuns    []int64
+	Dispatches       []Dispatch
 	ActionsForbidden bool
 
 	// StackedPRs[n] makes PUT /pulls/{n}/merge refuse like GitHub does for a
@@ -372,6 +383,9 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT "+apiV3+"/repos/{o}/{r}/pulls/{n}/merge", s.hMergePR)
 	mux.HandleFunc("GET "+apiV3+"/repos/{o}/{r}/actions/runs", s.hListRuns)
 	mux.HandleFunc("POST "+apiV3+"/repos/{o}/{r}/actions/runs/{id}/cancel", s.hCancelRun)
+	mux.HandleFunc("GET "+apiV3+"/repos/{o}/{r}/actions/runs/{id}", s.hGetRun)
+	mux.HandleFunc("GET "+apiV3+"/repos/{o}/{r}/actions/runs/{id}/jobs", s.hListJobs)
+	mux.HandleFunc("POST "+apiV3+"/repos/{o}/{r}/actions/workflows/{file}/dispatches", s.hDispatch)
 	mux.HandleFunc("GET "+apiV3+"/repos/{o}/{r}/git/commits/{sha}", s.hGetCommit)
 	mux.HandleFunc("GET "+apiV3+"/repos/{o}/{r}/pulls/{n}/merge-async/{uuid}", s.hMergeAsyncResult)
 	mux.HandleFunc("DELETE "+apiV3+"/repos/{o}/{r}/issues/{n}/labels/{l}", s.hRemoveLabel)
@@ -721,7 +735,11 @@ func (s *Server) hListAnnotations(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := []any{}
-	for _, runs := range rp.CheckRuns {
+	jobs := maps.Clone(rp.CheckRuns)
+	for _, run := range rp.Runs {
+		jobs[fmt.Sprint("run ", run.ID)] = run.Jobs
+	}
+	for _, runs := range jobs {
 		for _, cr := range runs {
 			if cr.ID != id {
 				continue
@@ -1071,6 +1089,72 @@ func (s *Server) hCancelRun(w http.ResponseWriter, r *http.Request) {
 	}
 	rp.CancelledRuns = append(rp.CancelledRuns, id)
 	writeJSON(w, 202, map[string]any{})
+}
+
+// hDispatch starts a run and names it, as GitHub does for return_run_details.
+func (s *Server) hDispatch(w http.ResponseWriter, r *http.Request) {
+	rp, ok := s.repoOr404(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		Ref              string            `json:"ref"`
+		Inputs           map[string]string `json:"inputs"`
+		ReturnRunDetails bool              `json:"return_run_details"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if rp.ActionsForbidden {
+		writeJSON(w, 403, map[string]any{"message": actionsForbidden})
+		return
+	}
+	rp.Dispatches = append(rp.Dispatches, Dispatch{Workflow: r.PathValue("file"), Ref: body.Ref, Inputs: body.Inputs})
+	run := &WorkflowRun{ID: int64(1000 + len(rp.Dispatches)), HeadBranch: body.Ref, HeadSHA: rp.Refs[body.Ref], Status: "queued"}
+	rp.Runs = append(rp.Runs, run)
+	if !body.ReturnRunDetails {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"workflow_run_id": run.ID})
+}
+
+func (s *Server) runOr404(w http.ResponseWriter, r *http.Request) (*WorkflowRun, bool) {
+	rp, ok := s.repoOr404(w, r)
+	if !ok {
+		return nil, false
+	}
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, run := range rp.Runs {
+		if run.ID == id {
+			return run, true
+		}
+	}
+	http.NotFound(w, r)
+	return nil, false
+}
+
+func (s *Server) hGetRun(w http.ResponseWriter, r *http.Request) {
+	if run, ok := s.runOr404(w, r); ok {
+		writeJSON(w, 200, map[string]any{"id": run.ID, "status": run.Status, "conclusion": run.Conclusion})
+	}
+}
+
+func (s *Server) hListJobs(w http.ResponseWriter, r *http.Request) {
+	run, ok := s.runOr404(w, r)
+	if !ok {
+		return
+	}
+	jobs := []any{}
+	for _, j := range run.Jobs {
+		jobs = append(jobs, map[string]any{"id": j.ID, "name": j.Name, "conclusion": j.Conclusion, "html_url": j.DetailsURL})
+	}
+	writeJSON(w, 200, map[string]any{"total_count": len(jobs), "jobs": jobs})
 }
 
 func (s *Server) hGetCommit(w http.ResponseWriter, r *http.Request) {

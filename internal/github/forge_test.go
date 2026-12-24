@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -575,6 +576,48 @@ func TestForge_CancelRuns(t *testing.T) {
 
 	repo.ActionsForbidden = true
 	_, err = rc.CancelRuns(context.Background(), "org", "app", "gitea-mq/batch/1", "old")
+	var perm *forge.MissingPermissionError
+	if !errors.As(err, &perm) || perm.Permission != "actions" {
+		t.Fatalf("err = %v, want a missing actions permission", err)
+	}
+}
+
+func TestForge_StartRunAndReadItsOutcome(t *testing.T) {
+	srv, f := newTestForge(t)
+	repo := srv.Repo("org", "app")
+	rs, ok := f.(forge.RunStarter)
+	if !ok {
+		t.Fatal("github forge cannot start runs")
+	}
+	ctx := context.Background()
+	id, err := rs.StartRun(ctx, "org", "app", "ci.yml", "gitea-mq-alone/1-1/10-1", map[string]string{"base": "main"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := repo.Dispatches; len(d) != 1 || d[0].Workflow != "ci.yml" || d[0].Ref != "gitea-mq-alone/1-1/10-1" || d[0].Inputs["base"] != "main" {
+		t.Fatalf("dispatched %+v", d)
+	}
+	if out, err := rs.RunOutcome(ctx, "org", "app", id); err != nil || out.Done {
+		t.Fatalf("a queued run is done: %+v, %v", out, err)
+	}
+
+	run := repo.Runs[0]
+	run.Status, run.Conclusion = "completed", "failure"
+	run.Jobs = []*ghfake.CheckRun{
+		{ID: 71, Name: "detect", Conclusion: "success"},
+		{ID: 72, Name: "test-python (unit-a)", Conclusion: "failure", DetailsURL: "https://ci/72", Annotations: []ghfake.Annotation{
+			{Path: ".github", StartLine: 1, Level: "failure", Message: "Process completed with exit code 1."},
+			{Path: "tests/test_a.py", StartLine: 3, Level: "failure", Message: "FAILED test_a"},
+		}},
+	}
+	out, err := rs.RunOutcome(ctx, "org", "app", id)
+	want := []forge.FailedCheck{{Name: "test-python (unit-a)", URL: "https://ci/72", Findings: []string{"tests/test_a.py:3: FAILED test_a"}}}
+	if err != nil || !out.Done || out.Conclusion != "failure" || !reflect.DeepEqual(out.Failed, want) {
+		t.Fatalf("outcome = %+v, %v; want %+v", out, err, want)
+	}
+
+	repo.ActionsForbidden = true
+	_, err = rs.StartRun(ctx, "org", "app", "ci.yml", "b", nil)
 	var perm *forge.MissingPermissionError
 	if !errors.As(err, &perm) || perm.Permission != "actions" {
 		t.Fatalf("err = %v, want a missing actions permission", err)

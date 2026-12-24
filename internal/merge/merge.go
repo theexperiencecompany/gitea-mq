@@ -18,6 +18,10 @@ import (
 // BranchPrefix is the prefix for temporary merge branches created by gitea-mq.
 const BranchPrefix = "gitea-mq/"
 
+// AlonePrefix is the namespace of the branches one PR of a failed batch is
+// tested alone on. It is outside BranchPrefix, whose pushes start the whole CI.
+const AlonePrefix = "gitea-mq-alone/"
+
 // StaleMirrorDescription marks gitea-mq/* mirrored statuses that were reset
 // when a PR re-entered testing. The forge has no delete-status API, so we
 // overwrite with this sentinel and later flip matching pendings to skipped.
@@ -146,7 +150,7 @@ func CleanupMergeBranch(ctx context.Context, f forge.Forge, owner, repo string, 
 	}
 }
 
-// CleanupStaleBranches deletes orphaned gitea-mq/* branches not referenced by
+// CleanupStaleBranches deletes orphaned gitea-mq/* and gitea-mq-alone/* branches not referenced by
 // any active queue entry or live batch. Called on startup to clean up after
 // crashes. spare lists additional branch names to keep (live batch branches).
 func CleanupStaleBranches(ctx context.Context, f forge.Forge, svc *queue.Service, owner, repo string, repoID int64, spare []string) error {
@@ -172,7 +176,7 @@ func CleanupStaleBranches(ctx context.Context, f forge.Forge, svc *queue.Service
 
 	var deleted int
 	for _, b := range branches {
-		if !strings.HasPrefix(b, BranchPrefix) {
+		if !strings.HasPrefix(b, BranchPrefix) && !strings.HasPrefix(b, AlonePrefix) {
 			continue
 		}
 		if activeBranches[b] {

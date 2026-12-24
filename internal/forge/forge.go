@@ -107,6 +107,23 @@ type RunCanceller interface {
 	CancelRuns(ctx context.Context, owner, repo, branch, sha string) (int, error)
 }
 
+// RunStarter is optionally implemented by forges that can start a CI workflow
+// on a branch and say how that one run ended (GitHub Actions). The workflow
+// takes base (the target branch) and only (a JSON list of the check runs to
+// repeat, as the forge names them).
+type RunStarter interface {
+	StartRun(ctx context.Context, owner, repo, workflow, branch string, inputs map[string]string) (id int64, err error)
+	RunOutcome(ctx context.Context, owner, repo string, id int64) (RunOutcome, error)
+}
+
+// RunOutcome is how a CI run ended, with the jobs that failed. Conclusion and
+// Failed are empty until it is Done.
+type RunOutcome struct {
+	Done       bool
+	Conclusion string
+	Failed     []FailedCheck
+}
+
 // FailedCheck is a CI job that failed on a commit and what it reported: its
 // failure findings ("path:line: message"), and its output title and summary.
 type FailedCheck struct {

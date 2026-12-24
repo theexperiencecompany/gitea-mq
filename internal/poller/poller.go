@@ -264,6 +264,12 @@ func pollMergeBranchChecks(ctx context.Context, deps *Deps, result *PollResult) 
 			if b.State != pg.BatchStateTesting || len(b.CurrentIds) == 0 {
 				continue
 			}
+			if batch.Blaming(b) {
+				if err := deps.Batch.CheckBlame(ctx, b.TargetBranch, b.ID); err != nil {
+					result.Errors = append(result.Errors, fmt.Errorf("batch #%d: test PRs alone: %w", b.ID, err))
+				}
+				continue
+			}
 			if batch.TimedOut(b, deps.CheckTimeout) {
 				if err := deps.Batch.HandleTimeout(ctx, b.TargetBranch, b.ID); err != nil {
 					result.Errors = append(result.Errors, fmt.Errorf("batch #%d timeout: %w", b.ID, err))

@@ -168,7 +168,8 @@ UPDATE batches SET
     testing_started_at = $12,
     base_batch_id = $13,
     base_sha = $14,
-    stack_merge = $15
+    stack_merge = $15,
+    blame = $16
 WHERE id = $1 AND state IN ('forming', 'testing')
 RETURNING *;
 

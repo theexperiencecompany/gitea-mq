@@ -164,6 +164,7 @@ type Batch struct {
 	BaseBatchID      pgtype.Int8        `json:"base_batch_id"`
 	BaseSha          pgtype.Text        `json:"base_sha"`
 	StackMerge       pgtype.Text        `json:"stack_merge"`
+	Blame            []byte             `json:"blame"`
 }
 
 type CheckStatus struct {

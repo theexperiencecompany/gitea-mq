@@ -82,7 +82,7 @@ func (q *Queries) CountQueuePosition(ctx context.Context, arg CountQueuePosition
 const createBatch = `-- name: CreateBatch :one
 INSERT INTO batches (repo_id, target_branch, member_ids, current_ids, base_batch_id)
 VALUES ($1, $2, $3, $3, $4)
-RETURNING id, repo_id, target_branch, state, member_ids, current_ids, pending, landed_ids, ejected_ids, branch_name, branch_sha, builds, ff_retries, flaky, created_at, testing_started_at, base_batch_id, base_sha, stack_merge
+RETURNING id, repo_id, target_branch, state, member_ids, current_ids, pending, landed_ids, ejected_ids, branch_name, branch_sha, builds, ff_retries, flaky, created_at, testing_started_at, base_batch_id, base_sha, stack_merge, blame
 `
 
 type CreateBatchParams struct {
@@ -120,6 +120,7 @@ func (q *Queries) CreateBatch(ctx context.Context, arg CreateBatchParams) (Batch
 		&i.BaseBatchID,
 		&i.BaseSha,
 		&i.StackMerge,
+		&i.Blame,
 	)
 	return i, err
 }
@@ -211,7 +212,7 @@ func (q *Queries) EnqueuePR(ctx context.Context, arg EnqueuePRParams) (QueueEntr
 }
 
 const getBatch = `-- name: GetBatch :one
-SELECT id, repo_id, target_branch, state, member_ids, current_ids, pending, landed_ids, ejected_ids, branch_name, branch_sha, builds, ff_retries, flaky, created_at, testing_started_at, base_batch_id, base_sha, stack_merge FROM batches WHERE id = $1
+SELECT id, repo_id, target_branch, state, member_ids, current_ids, pending, landed_ids, ejected_ids, branch_name, branch_sha, builds, ff_retries, flaky, created_at, testing_started_at, base_batch_id, base_sha, stack_merge, blame FROM batches WHERE id = $1
 `
 
 func (q *Queries) GetBatch(ctx context.Context, id int64) (Batch, error) {
@@ -237,6 +238,7 @@ func (q *Queries) GetBatch(ctx context.Context, id int64) (Batch, error) {
 		&i.BaseBatchID,
 		&i.BaseSha,
 		&i.StackMerge,
+		&i.Blame,
 	)
 	return i, err
 }
@@ -352,7 +354,7 @@ func (q *Queries) GetHeadOfQueue(ctx context.Context, arg GetHeadOfQueueParams) 
 }
 
 const getLiveBatch = `-- name: GetLiveBatch :one
-SELECT id, repo_id, target_branch, state, member_ids, current_ids, pending, landed_ids, ejected_ids, branch_name, branch_sha, builds, ff_retries, flaky, created_at, testing_started_at, base_batch_id, base_sha, stack_merge FROM batches
+SELECT id, repo_id, target_branch, state, member_ids, current_ids, pending, landed_ids, ejected_ids, branch_name, branch_sha, builds, ff_retries, flaky, created_at, testing_started_at, base_batch_id, base_sha, stack_merge, blame FROM batches
 WHERE repo_id = $1 AND target_branch = $2 AND state IN ('forming', 'testing')
 ORDER BY id LIMIT 1
 `
@@ -385,6 +387,7 @@ func (q *Queries) GetLiveBatch(ctx context.Context, arg GetLiveBatchParams) (Bat
 		&i.BaseBatchID,
 		&i.BaseSha,
 		&i.StackMerge,
+		&i.Blame,
 	)
 	return i, err
 }
@@ -496,7 +499,7 @@ func (q *Queries) ListActiveEntriesByRepo(ctx context.Context, repoID int64) ([]
 }
 
 const listLiveBatchesByRepo = `-- name: ListLiveBatchesByRepo :many
-SELECT id, repo_id, target_branch, state, member_ids, current_ids, pending, landed_ids, ejected_ids, branch_name, branch_sha, builds, ff_retries, flaky, created_at, testing_started_at, base_batch_id, base_sha, stack_merge FROM batches
+SELECT id, repo_id, target_branch, state, member_ids, current_ids, pending, landed_ids, ejected_ids, branch_name, branch_sha, builds, ff_retries, flaky, created_at, testing_started_at, base_batch_id, base_sha, stack_merge, blame FROM batches
 WHERE repo_id = $1 AND state IN ('forming', 'testing')
 ORDER BY id
 `
@@ -530,6 +533,7 @@ func (q *Queries) ListLiveBatchesByRepo(ctx context.Context, repoID int64) ([]Ba
 			&i.BaseBatchID,
 			&i.BaseSha,
 			&i.StackMerge,
+			&i.Blame,
 		); err != nil {
 			return nil, err
 		}
@@ -542,7 +546,7 @@ func (q *Queries) ListLiveBatchesByRepo(ctx context.Context, repoID int64) ([]Ba
 }
 
 const listLiveBatchesForBranch = `-- name: ListLiveBatchesForBranch :many
-SELECT id, repo_id, target_branch, state, member_ids, current_ids, pending, landed_ids, ejected_ids, branch_name, branch_sha, builds, ff_retries, flaky, created_at, testing_started_at, base_batch_id, base_sha, stack_merge FROM batches
+SELECT id, repo_id, target_branch, state, member_ids, current_ids, pending, landed_ids, ejected_ids, branch_name, branch_sha, builds, ff_retries, flaky, created_at, testing_started_at, base_batch_id, base_sha, stack_merge, blame FROM batches
 WHERE repo_id = $1 AND target_branch = $2 AND state IN ('forming', 'testing')
 ORDER BY id
 `
@@ -581,6 +585,7 @@ func (q *Queries) ListLiveBatchesForBranch(ctx context.Context, arg ListLiveBatc
 			&i.BaseBatchID,
 			&i.BaseSha,
 			&i.StackMerge,
+			&i.Blame,
 		); err != nil {
 			return nil, err
 		}
@@ -729,9 +734,10 @@ UPDATE batches SET
     testing_started_at = $12,
     base_batch_id = $13,
     base_sha = $14,
-    stack_merge = $15
+    stack_merge = $15,
+    blame = $16
 WHERE id = $1 AND state IN ('forming', 'testing')
-RETURNING id, repo_id, target_branch, state, member_ids, current_ids, pending, landed_ids, ejected_ids, branch_name, branch_sha, builds, ff_retries, flaky, created_at, testing_started_at, base_batch_id, base_sha, stack_merge
+RETURNING id, repo_id, target_branch, state, member_ids, current_ids, pending, landed_ids, ejected_ids, branch_name, branch_sha, builds, ff_retries, flaky, created_at, testing_started_at, base_batch_id, base_sha, stack_merge, blame
 `
 
 type SaveBatchParams struct {
@@ -750,6 +756,7 @@ type SaveBatchParams struct {
 	BaseBatchID      pgtype.Int8        `json:"base_batch_id"`
 	BaseSha          pgtype.Text        `json:"base_sha"`
 	StackMerge       pgtype.Text        `json:"stack_merge"`
+	Blame            []byte             `json:"blame"`
 }
 
 func (q *Queries) SaveBatch(ctx context.Context, arg SaveBatchParams) (Batch, error) {
@@ -769,6 +776,7 @@ func (q *Queries) SaveBatch(ctx context.Context, arg SaveBatchParams) (Batch, er
 		arg.BaseBatchID,
 		arg.BaseSha,
 		arg.StackMerge,
+		arg.Blame,
 	)
 	var i Batch
 	err := row.Scan(
@@ -791,6 +799,7 @@ func (q *Queries) SaveBatch(ctx context.Context, arg SaveBatchParams) (Batch, er
 		&i.BaseBatchID,
 		&i.BaseSha,
 		&i.StackMerge,
+		&i.Blame,
 	)
 	return i, err
 }

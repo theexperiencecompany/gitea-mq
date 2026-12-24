@@ -419,19 +419,99 @@ func (f *githubForge) FailedChecks(ctx context.Context, owner, name, sha string)
 			Name: cr.GetName(), URL: cr.GetDetailsURL(),
 			Title: cr.GetOutput().GetTitle(), Summary: cr.GetOutput().GetSummary(),
 		}
-		for a, err := range c.Checks.ListCheckRunAnnotationsIter(ctx, owner, name, cr.GetID(), &gh.ListOptions{PerPage: 100}) {
-			if err != nil {
-				return nil, fmt.Errorf("list annotations of check run %d: %w", cr.GetID(), err)
-			}
-			if a.GetAnnotationLevel() != "failure" || runnerExitAnnotation.MatchString(a.GetMessage()) {
-				continue
-			}
-			fc.Findings = append(fc.Findings, fmt.Sprintf("%s:%d: %s", a.GetPath(), a.GetStartLine(), a.GetMessage()))
+		if fc.Findings, err = findings(ctx, c, owner, name, cr.GetID()); err != nil {
+			return nil, err
 		}
 		out = append(out, fc)
 	}
 	slices.SortFunc(out, func(a, b forge.FailedCheck) int { return strings.Compare(a.Name, b.Name) })
 	return out, nil
+}
+
+// findings are a check run's failure-level annotations.
+func findings(ctx context.Context, c *gh.Client, owner, name string, checkRun int64) ([]string, error) {
+	var out []string
+	for a, err := range c.Checks.ListCheckRunAnnotationsIter(ctx, owner, name, checkRun, &gh.ListOptions{PerPage: 100}) {
+		if err != nil {
+			return nil, fmt.Errorf("list annotations of check run %d: %w", checkRun, err)
+		}
+		if a.GetAnnotationLevel() != "failure" || runnerExitAnnotation.MatchString(a.GetMessage()) {
+			continue
+		}
+		out = append(out, fmt.Sprintf("%s:%d: %s", a.GetPath(), a.GetStartLine(), a.GetMessage()))
+	}
+	return out, nil
+}
+
+// StartRun starts a workflow on branch. The App needs Actions: Read and write.
+func (f *githubForge) StartRun(ctx context.Context, owner, name, workflow, branch string, inputs map[string]string) (int64, error) {
+	c, err := f.app.ClientForRepo(owner, name)
+	if err != nil {
+		return 0, err
+	}
+	in := make(map[string]any, len(inputs))
+	for k, v := range inputs {
+		in[k] = v
+	}
+	run, resp, err := c.Actions.CreateWorkflowDispatchEventByFileName(ctx, owner, name, workflow,
+		gh.CreateWorkflowDispatchEventRequest{Ref: branch, Inputs: in, ReturnRunDetails: gh.Ptr(true)})
+	if err != nil {
+		return 0, fmt.Errorf("dispatch %s on %s: %w", workflow, branch, actionsForbidden(resp, err))
+	}
+	if run == nil || run.WorkflowRunID == nil {
+		return 0, fmt.Errorf("dispatch %s on %s: GitHub named no run", workflow, branch)
+	}
+	return *run.WorkflowRunID, nil
+}
+
+// RunOutcome reads one workflow run and, when it failed, its failed jobs with
+// their annotations. A job's ID is its check run's.
+func (f *githubForge) RunOutcome(ctx context.Context, owner, name string, id int64) (forge.RunOutcome, error) {
+	c, err := f.app.ClientForRepo(owner, name)
+	if err != nil {
+		return forge.RunOutcome{}, err
+	}
+	run, _, err := c.Actions.GetWorkflowRunByID(ctx, owner, name, id)
+	if err != nil {
+		return forge.RunOutcome{}, fmt.Errorf("get run %d: %w", id, err)
+	}
+	if run.GetStatus() != "completed" {
+		return forge.RunOutcome{}, nil
+	}
+	out := forge.RunOutcome{Done: true, Conclusion: run.GetConclusion()}
+	if !forge.FailedConclusion(out.Conclusion) {
+		return out, nil
+	}
+	opts := &gh.ListWorkflowJobsOptions{ListOptions: gh.ListOptions{PerPage: 100}}
+	for {
+		jobs, resp, err := c.Actions.ListWorkflowJobs(ctx, owner, name, id, opts)
+		if err != nil {
+			return forge.RunOutcome{}, fmt.Errorf("list jobs of run %d: %w", id, err)
+		}
+		for _, job := range jobs.Jobs {
+			if !forge.FailedConclusion(job.GetConclusion()) {
+				continue
+			}
+			fc := forge.FailedCheck{Name: job.GetName(), URL: job.GetHTMLURL()}
+			if fc.Findings, err = findings(ctx, c, owner, name, job.GetID()); err != nil {
+				return forge.RunOutcome{}, err
+			}
+			out.Failed = append(out.Failed, fc)
+		}
+		if resp.NextPage == 0 {
+			return out, nil
+		}
+		opts.Page = resp.NextPage
+	}
+}
+
+// actionsForbidden names the permission a refused Actions call is missing.
+func actionsForbidden(resp *gh.Response, err error) error {
+	var ghErr *gh.ErrorResponse
+	if resp != nil && resp.StatusCode == http.StatusForbidden && errors.As(err, &ghErr) {
+		return &forge.MissingPermissionError{Permission: "actions", Message: ghErr.Message}
+	}
+	return err
 }
 
 // CancelRuns cancels the unfinished GitHub Actions runs of sha on branch. The
@@ -441,19 +521,12 @@ func (f *githubForge) CancelRuns(ctx context.Context, owner, name, branch, sha s
 	if err != nil {
 		return 0, err
 	}
-	forbidden := func(resp *gh.Response, err error) error {
-		var ghErr *gh.ErrorResponse
-		if resp != nil && resp.StatusCode == http.StatusForbidden && errors.As(err, &ghErr) {
-			return &forge.MissingPermissionError{Permission: "actions", Message: ghErr.Message}
-		}
-		return err
-	}
 	opts := &gh.ListWorkflowRunsOptions{Branch: branch, HeadSHA: sha, ListOptions: gh.ListOptions{PerPage: 100}}
 	var ids []int64
 	for {
 		runs, resp, err := c.Actions.ListRepositoryWorkflowRuns(ctx, owner, name, opts)
 		if err != nil {
-			return 0, fmt.Errorf("list runs of %s: %w", branch, forbidden(resp, err))
+			return 0, fmt.Errorf("list runs of %s: %w", branch, actionsForbidden(resp, err))
 		}
 		for _, run := range runs.WorkflowRuns {
 			if run.GetStatus() != "completed" {
@@ -469,7 +542,7 @@ func (f *githubForge) CancelRuns(ctx context.Context, owner, name, branch, sha s
 		resp, err := c.Actions.CancelWorkflowRunByID(ctx, owner, name, id)
 		var accepted *gh.AcceptedError
 		if err != nil && !errors.As(err, &accepted) {
-			return i, fmt.Errorf("cancel run %d: %w", id, forbidden(resp, err))
+			return i, fmt.Errorf("cancel run %d: %w", id, actionsForbidden(resp, err))
 		}
 	}
 	return len(ids), nil
