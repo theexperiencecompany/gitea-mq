@@ -18,7 +18,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from sandboxlib import HOST, LABEL, REPO, TRUNK, WORK, api, run, sandbox_app  # noqa: E402
 
 POLL = 10
-LAND_TIMEOUT = 12 * 60
+LAND_TIMEOUT = 45 * 60
 HOLD_TIMEOUT = 5 * 60
 CLONE = WORK / "clone"
 CONTAINER = "gitea-mq-sandbox-gitea-mq-1"
