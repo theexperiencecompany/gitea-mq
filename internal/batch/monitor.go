@@ -28,6 +28,10 @@ func (e *Engine) HandleCheck(ctx context.Context, entry *pg.QueueEntry, checkCtx
 	if !entry.MergeBranchSha.Valid || entry.MergeBranchSha.String != b.BranchSha.String {
 		return nil
 	}
+	// This build failed already; CheckBlame decides what follows.
+	if Blaming(b) {
+		return nil
+	}
 
 	if err := e.Queue.SaveCheckStatus(ctx, entry.ID, checkCtx, state, targetURL); err != nil {
 		return err
@@ -59,7 +63,7 @@ func (e *Engine) HandleCheck(ctx context.Context, entry *pg.QueueEntry, checkCtx
 		return e.HandleFail(ctx, b, fc, fu)
 	default:
 		if TimedOut(b, e.CheckTimeout) {
-			return e.HandleFail(ctx, b, "timeout", "")
+			return e.HandleFail(ctx, b, timeoutCheck, "")
 		}
 	}
 	return nil

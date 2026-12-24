@@ -42,6 +42,8 @@ type MockForge struct {
 	CommitTreeFn        func(ctx context.Context, owner, repo, sha string) (string, error)
 	CancelRunsFn        func(ctx context.Context, owner, repo, branch, sha string) (int, error)
 	FailedChecksFn      func(ctx context.Context, owner, repo, sha string) ([]FailedCheck, error)
+	StartRunFn          func(ctx context.Context, owner, repo, workflow, branch string, inputs map[string]string) (int64, error)
+	RunOutcomeFn        func(ctx context.Context, owner, repo string, id int64) (RunOutcome, error)
 	SquashMergeStackFn  func(ctx context.Context, owner, repo string, top int64, headSHA string) error
 	IsUpToDateFn        func(ctx context.Context, owner, name, base, headSHA string) (bool, error)
 	CancelAutoMergeFn   func(ctx context.Context, owner, name string, number int64) error
@@ -70,7 +72,24 @@ var (
 	_ SquashLander       = (*MockForge)(nil)
 	_ RunCanceller       = (*MockForge)(nil)
 	_ FailureReporter    = (*MockForge)(nil)
+	_ RunStarter         = (*MockForge)(nil)
 )
+
+func (m *MockForge) StartRun(ctx context.Context, owner, repo, workflow, branch string, inputs map[string]string) (int64, error) {
+	m.record("StartRun", owner, repo, workflow, branch, inputs)
+	if m.StartRunFn != nil {
+		return m.StartRunFn(ctx, owner, repo, workflow, branch, inputs)
+	}
+	return 0, nil
+}
+
+func (m *MockForge) RunOutcome(ctx context.Context, owner, repo string, id int64) (RunOutcome, error) {
+	m.record("RunOutcome", owner, repo, id)
+	if m.RunOutcomeFn != nil {
+		return m.RunOutcomeFn(ctx, owner, repo, id)
+	}
+	return RunOutcome{}, nil
+}
 
 func (m *MockForge) RemoveLabel(ctx context.Context, owner, name string, number int64, label string) error {
 	m.record("RemoveLabel", owner, name, number, label)

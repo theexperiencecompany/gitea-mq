@@ -47,6 +47,7 @@ type Config struct {
 	BatchParallel       int
 	FailFast            bool
 	FailFastIgnore      []string
+	BlameWorkflow       string
 	EjectHint           string
 	RequeueOnPush       bool
 	BisectMaxSteps      int
@@ -223,6 +224,7 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 	cfg.FailFastIgnore = parseNames("GITEA_MQ_FAIL_FAST_IGNORE")
+	cfg.BlameWorkflow = os.Getenv("GITEA_MQ_BLAME_WORKFLOW")
 	cfg.EjectHint = os.Getenv("GITEA_MQ_EJECT_HINT")
 	cfg.RequeueOnPush, err = parseBool("GITEA_MQ_REQUEUE_ON_PUSH", false)
 	if err != nil {

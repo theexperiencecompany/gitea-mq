@@ -72,6 +72,7 @@ func run() error {
 		"batch_parallel", cfg.BatchParallel,
 		"fail_fast", cfg.FailFast,
 		"fail_fast_ignore", cfg.FailFastIgnore,
+		"blame_workflow", cfg.BlameWorkflow,
 	)
 
 	// Graceful shutdown context.
@@ -150,6 +151,7 @@ func run() error {
 		BatchParallel:       cfg.BatchParallel,
 		FailFast:            cfg.FailFast,
 		FailFastIgnore:      cfg.FailFastIgnore,
+		BlameWorkflow:       cfg.BlameWorkflow,
 		EjectHint:           cfg.EjectHint,
 		RequeueOnPush:       cfg.RequeueOnPush,
 		BisectMaxSteps:      cfg.BisectMaxSteps,

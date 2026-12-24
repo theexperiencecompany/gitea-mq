@@ -246,6 +246,7 @@ func saveBatch(ctx context.Context, q *pg.Queries, b *pg.Batch) error {
 		BaseBatchID:      b.BaseBatchID,
 		BaseSha:          b.BaseSha,
 		StackMerge:       b.StackMerge,
+		Blame:            b.Blame,
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrBatchNotLive

@@ -130,6 +130,7 @@ Variables marked `/ _FILE` can instead be read from the file named by
 | `GITEA_MQ_BATCH_MAX` | no | `1` | Max PRs tested together as one batch. `1` = batching off (legacy behaviour). `0` = everything currently queued |
 | `GITEA_MQ_BATCH_PARALLEL` | no | `1` | How many batches of a branch test at once; each one after the first is built on the tested tip of the one before. Needs `GITEA_MQ_BATCH_MAX` ≠ 1. See [Parallel batches](#parallel-batches) |
 | `GITEA_MQ_FAIL_FAST` | no | `false` | Fail a testing batch on its first failed GitHub Actions job instead of waiting for the required checks. See [Fail fast](#fail-fast) |
+| `GITEA_MQ_BLAME_WORKFLOW` | no | (empty) | Workflow file (e.g. `ci.yml`) that repeats a failed batch's failed checks on each PR alone, to eject the culprit without bisecting. See [Finding the culprit](#finding-the-culprit) |
 | `GITEA_MQ_FAIL_FAST_IGNORE` | no | (empty) | Comma-separated check-run names that never trip `GITEA_MQ_FAIL_FAST` |
 | `GITEA_MQ_EJECT_HINT` | no | (empty) | A line added to every failed-check ejection comment; `{pr}` becomes the PR number, e.g. ``Reproduce: `mise ci:status {pr}` `` |
 | `GITEA_MQ_REQUEUE_ON_PUSH` | no | `false` | A queued PR that gets new commits keeps its merge label and auto-merge: it leaves its batch (which is rebuilt without it) and re-enters the queue at the new head once that head's checks pass. Off: the merge intent is withdrawn, as before |
@@ -239,6 +240,28 @@ the same time (upstream discussion: #178).
   newest batch.
 - `gitea_mq_batch_follower_rebuilds_total{reason}` counts the rebuilds
   (`base_rebuilt`, `base_not_landed`); each is logged with both batches.
+
+### Finding the culprit
+
+With `GITEA_MQ_BLAME_WORKFLOW=ci.yml` (GitHub), a batch of several PRs that
+fails is not bisected first. Every PR is built alone on the target
+(`gitea-mq-alone/<batch>-<build>/<pr>-<n>`) and the workflow is started on it,
+twice, all at the same time, with two inputs: `base` (the target branch) and
+`only` (a JSON list of the check runs that failed, as GitHub names them; the
+workflow must run those checks and nothing else, and fail on a name it does not
+know). Then:
+
+- The PRs that fail both times, in the same job and in a file the batch's
+  failure named, are ejected and the rest is rebuilt. When that is every PR,
+  the comment says the cause is probably on the target branch.
+- When every PR passes at least once, the failure was random or needs two PRs
+  together: the batch is tested once more, and bisected if it fails again.
+- Anything else (a run that was cancelled, failed elsewhere, could not start or
+  takes over 30 minutes) falls back to bisecting.
+
+The round is stored on the batch, so it survives a restart, and it ends when a
+member is pushed to or leaves. It needs the App's **Actions: Read and write**
+permission. Stacks are tested alone anyway and are not affected.
 
 ### Fail fast
 

@@ -50,6 +50,7 @@ type Deps struct {
 	BatchParallel       int
 	FailFast            bool
 	FailFastIgnore      []string
+	BlameWorkflow       string
 	EjectHint           string
 	RequeueOnPush       bool
 	// Holds collects why labelled PRs are held, for the dashboard.
@@ -137,6 +138,7 @@ func (r *RepoRegistry) Add(ctx context.Context, ref forge.RepoRef) error {
 			Parallel:       r.deps.BatchParallel,
 			FailFast:       r.deps.FailFast,
 			FailFastIgnore: r.deps.FailFastIgnore,
+			BlameWorkflow:  r.deps.BlameWorkflow,
 			EjectHint:      r.deps.EjectHint,
 			RequeueOnPush:  r.deps.RequeueOnPush,
 			BisectMaxSteps: r.deps.BisectMaxSteps,
