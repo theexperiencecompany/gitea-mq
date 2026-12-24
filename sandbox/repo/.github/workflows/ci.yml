@@ -89,6 +89,8 @@ jobs:
     timeout-minutes: 2
     steps:
       - run: |
+          # Only a run limited to some checks may skip a lane.
+          allowed=" success ${{ inputs.only && 'skipped' }} "
           for result in "${{ needs.lint.result }}" "${{ needs.slow.result }}"; do
-            test "$result" = success || { test "$result" = skipped && test -n "${{ inputs.only }}"; }
+            if [[ "$allowed" != *" $result "* ]]; then echo "a lane ended: $result"; exit 1; fi
           done
