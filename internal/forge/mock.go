@@ -3,6 +3,7 @@ package forge
 import (
 	"cmp"
 	"context"
+	"fmt"
 	"sync"
 )
 
@@ -248,6 +249,22 @@ func (m *MockForge) MergeBlockers(ctx context.Context, owner, name, base string,
 		return m.MergeBlockersFn(ctx, owner, name, base, numbers)
 	}
 	return nil, nil
+}
+
+// MergeID names a merge once the test's code asked for one or resumed it.
+func (m *MockForge) MergeID(_, _ string, number int64) string {
+	for _, method := range []string{"MergePR", "SquashMergeStack", "ResumeMerge"} {
+		for _, c := range m.CallsTo(method) {
+			if c.Args[2] == number {
+				return fmt.Sprintf("merge-%d", number)
+			}
+		}
+	}
+	return ""
+}
+
+func (m *MockForge) ResumeMerge(owner, name string, number int64, id string) {
+	m.record("ResumeMerge", owner, name, number, id)
 }
 
 func (m *MockForge) LastMergeResult(ctx context.Context, owner, name string, number int64) (*MergeResult, error) {

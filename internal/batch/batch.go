@@ -659,7 +659,7 @@ func (e *Engine) HandlePass(ctx context.Context, b *pg.Batch) error {
 	// A stack merge the forge still runs is past the point of return: nothing
 	// below may eject the stack or start another landing before it ends.
 	if len(entries) == 1 {
-		pending, err := e.stackMergePending(ctx, entries[0].PrNumber)
+		pending, err := e.stackMergePending(ctx, b, entries[0].PrNumber)
 		if err != nil {
 			return err
 		}
@@ -1124,7 +1124,15 @@ func (e *Engine) landStack(ctx context.Context, b *pg.Batch, ent *pg.QueueEntry,
 		setAll(forge.MQStatus{State: pg.CheckStateSuccess, Description: fmt.Sprintf("Merging stack via batch #%d", b.ID)})
 		// Lower members were never queued, so only the top has mirrored checks.
 		merge.SkipPendingMirroredChecks(ctx, e.Forge, e.Owner, e.Repo, ent.PrHeadSha)
-
+		// Saved before the forge hears of it: a crash in between leaves a merge
+		// that may not exist, never one nobody knows of.
+		b.StackMerge = pgtype.Text{Valid: true}
+		if err := e.Queue.SaveBatch(ctx, b); err != nil {
+			return err
+		}
+	}
+	// Asking again for a merge already running or done is answered with it.
+	if b.StackMerge.String == "" {
 		if err := e.mergeStack(ctx, ent); err != nil {
 			if requeued, moveErr := e.requeuePushed(ctx, b, ent); requeued || moveErr != nil {
 				return moveErr
@@ -1135,6 +1143,12 @@ func (e *Engine) landStack(ctx context.Context, b *pg.Batch, ent *pg.QueueEntry,
 					"Check the required checks and rules of every PR in the stack, then re-schedule.", err))
 			b.CurrentIds = nil
 			return e.next(ctx, b)
+		}
+		if r, ok := e.Forge.(forge.MergeResulter); ok {
+			b.StackMerge.String = r.MergeID(e.Owner, e.Repo, ent.PrNumber)
+			if err := e.Queue.SaveBatch(ctx, b); err != nil {
+				return err
+			}
 		}
 	}
 	// The forge merges in the background and can still refuse a member, so
@@ -1187,12 +1201,18 @@ func (e *Engine) landStack(ctx context.Context, b *pg.Batch, ent *pg.QueueEntry,
 	return e.finish(ctx, b, build)
 }
 
-// stackMergePending reports whether the forge is still running a stack merge
-// gitea-mq asked for.
-func (e *Engine) stackMergePending(ctx context.Context, top int64) (bool, error) {
+// stackMergePending reports whether the stack merge gitea-mq asked the forge
+// for may still run. The batch remembers it, so it holds across a restart.
+func (e *Engine) stackMergePending(ctx context.Context, b *pg.Batch, top int64) (bool, error) {
 	r, ok := e.Forge.(forge.MergeResulter)
-	if !ok {
+	if !ok || !b.StackMerge.Valid {
 		return false, nil
+	}
+	if b.StackMerge.String == "" {
+		return true, nil
+	}
+	if r.MergeID(e.Owner, e.Repo, top) == "" {
+		r.ResumeMerge(e.Owner, e.Repo, top, b.StackMerge.String)
 	}
 	res, err := r.LastMergeResult(ctx, e.Owner, e.Repo, top)
 	if err != nil {
@@ -1482,6 +1502,11 @@ func (e *Engine) HandleFail(ctx context.Context, b *pg.Batch, failedCheck, targe
 	if len(b.CurrentIds) == 1 {
 		entries, _ := e.Queue.GetEntriesByIDs(ctx, b.CurrentIds)
 		if len(entries) == 1 {
+			// Too late to eject a stack the forge is merging already.
+			merging, err := e.stackMergePending(ctx, b, entries[0].PrNumber)
+			if err != nil || merging {
+				return err
+			}
 			e.eject(ctx, b, &entries[0], metrics.ReasonCheckFailed, pg.CheckStateFailure,
 				"Check failed: "+failedCheck,
 				e.checkFailedComment(ctx, b, entries[0].PrNumber, failedCheck, targetURL))
@@ -1556,7 +1581,7 @@ func (e *Engine) OnMemberRemoved(ctx context.Context, targetBranch string, batch
 			return err
 		}
 		if len(entries) == 1 {
-			merging, err := e.stackMergePending(ctx, entries[0].PrNumber)
+			merging, err := e.stackMergePending(ctx, b, entries[0].PrNumber)
 			if err != nil {
 				return err
 			}
@@ -1732,6 +1757,7 @@ func (e *Engine) stack(ctx context.Context, base string, heads []string, branch 
 // state guard) and then runs Build.
 func (e *Engine) rebuild(ctx context.Context, b *pg.Batch) error {
 	b.State = pg.BatchStateForming
+	b.StackMerge = pgtype.Text{}
 	if err := e.Queue.SaveBatch(ctx, b, b.EjectedIds...); err != nil {
 		return err
 	}
@@ -1741,6 +1767,7 @@ func (e *Engine) rebuild(ctx context.Context, b *pg.Batch) error {
 // popNext pops the pending stack into current or marks the batch done.
 // Returns true when a build is needed.
 func popNext(b *pg.Batch) bool {
+	b.StackMerge = pgtype.Text{}
 	pending := loadPending(b.Pending)
 	if n := len(pending); n > 0 {
 		b.CurrentIds = pending[n-1]

@@ -163,6 +163,7 @@ type Batch struct {
 	TestingStartedAt pgtype.Timestamptz `json:"testing_started_at"`
 	BaseBatchID      pgtype.Int8        `json:"base_batch_id"`
 	BaseSha          pgtype.Text        `json:"base_sha"`
+	StackMerge       pgtype.Text        `json:"stack_merge"`
 }
 
 type CheckStatus struct {

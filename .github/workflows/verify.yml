@@ -1,0 +1,39 @@
+name: Verify
+on:
+  pull_request:
+  push:
+    branches: [squash-each]
+permissions:
+  contents: read
+concurrency:
+  group: verify-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+      # The tests start their own Postgres from these binaries.
+      - run: ls -d /usr/lib/postgresql/*/bin >> "$GITHUB_PATH"
+      - run: go vet ./... && go test ./...
+  models:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: verify/go.mod
+          cache-dependency-path: verify/go.sum
+      # The stand-in database must answer like the real one.
+      - run: ls -d /usr/lib/postgresql/*/bin >> "$GITHUB_PATH"
+      - run: cd verify && go test ./standin
+      - run: verify/check.sh
