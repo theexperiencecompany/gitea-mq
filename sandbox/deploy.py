@@ -61,7 +61,7 @@ def main(image: str) -> None:
         "GITEA_MQ_GITHUB_PRIVATE_KEY_FILE=/run/secrets/github-app.pem",
         f"GITEA_MQ_GITHUB_WEBHOOK_SECRET={secrets.token_hex(16)}",
         f"GITEA_MQ_GITHUB_REPOS={REPO}",
-        f"GITEA_MQ_EXTERNAL_URL=http://{HOST}:8090",
+        f"GITEA_MQ_EXTERNAL_URL=http://{HOST}:18397",
         # No webhooks reach the sandbox: polling drives it.
         "GITEA_MQ_POLL_INTERVAL=15s", "GITEA_MQ_IDLE_POLL_INTERVAL=15s",
         *prod_settings(),
@@ -73,13 +73,13 @@ def main(image: str) -> None:
     compose = f"cd ~/{REMOTE_DIR} && IMAGE={image} docker compose"
     ssh(HOST, f"{compose} down -v --remove-orphans && {compose} pull -q gitea-mq && {compose} up -d --wait")
     for _ in range(30):
-        if subprocess.run(["ssh", HOST, "curl -fsS localhost:8090/healthz"], capture_output=True).returncode == 0:
+        if subprocess.run(["ssh", HOST, "curl -fsS localhost:18397/healthz"], capture_output=True).returncode == 0:
             break
         time.sleep(2)
     else:
         sys.exit("sandbox queue never became healthy:\n" + ssh(HOST, f"{compose} logs --tail 40 gitea-mq"))
     print(ssh(HOST, f"{compose} logs gitea-mq 2>&1 | grep -m3 -E 'starting|discovery: reconciled|managed'"), end="")
-    print(f"sandbox queue up: {image} (dashboard http://{HOST}:8090 over the tailnet)")
+    print(f"sandbox queue up: {image} (dashboard http://{HOST}:18397 over the tailnet)")
 
 
 if __name__ == "__main__":

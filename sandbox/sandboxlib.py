@@ -44,7 +44,7 @@ def api(path: str, method: str = "GET", body: object | None = None, check: bool 
             return json.loads(out) if out.strip() else None
         except RuntimeError as e:
             # A read is safe to repeat through a GitHub 5xx or a dropped connection.
-            if method != "GET" or attempt == 5 or not re.search(r"HTTP 5\d\d|connect|timeout|EOF", str(e)):
+            if method != "GET" or attempt == 5 or not re.search(r"HTTP 5\d\d|rate limit|connect|timeout|EOF", str(e)):
                 raise
             print(f"    GitHub read failed, retrying: {str(e).splitlines()[-1]}", flush=True)
             time.sleep(5)
