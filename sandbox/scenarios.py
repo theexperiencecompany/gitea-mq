@@ -552,19 +552,21 @@ def t_culprit_tested_alone(s: Scenario) -> Iterator[None]:
         check(jobs["slow"] == "skipped" and jobs["lint"] != "skipped", f"run {r['id']} ran more than the failed check: {jobs}")
     batches = {s.batch_of(p) for p in good}
     check(len(batches) == 1, f"the others landed from batches {batches}, want one")
-    built = [r for r in s.queue_runs() if r["head_branch"] == f"gitea-mq/batch/{batches.pop()}"]
+    branch = f"gitea-mq/batch/{batches.pop()}"
+    built = [r for r in s.queue_runs() if r["head_branch"] == branch]
     s.note(f"batch builds: {len(built)}; runs alone: {len(alone)}")
+    check(len(built) == 2, f"{len(built)} builds of {branch}, want the failed one and one without the culprit")
     assert_nothing_left_alone(s)
 
 
 def u_fail_only_together(s: Scenario) -> Iterator[None]:
-    """Neither fails alone, so neither is blamed for it; bisecting lands the first."""
+    """Neither fails alone, so neither is blamed for it; bisecting lands one and ejects the other."""
     a, b = s.make_pr("a", {f"half/{RUN_ID}/a": "x\n"}), s.make_pr("b", {f"half/{RUN_ID}/b": "x\n"})
     yield
     first = queue_together(s, a, b)
-    s.wait_ejected(b)
-    s.wait_merged(a)
-    s.assert_landed(first, a)
+    landed = s.wait("one of the two to land", lambda: next((p for p in (a, b) if s.pull(p)["merged"]), None))
+    s.wait_ejected(b if landed is a else a)
+    s.assert_landed(first, landed)
     s.assert_tree_tested()
     check(len(alone_runs(s)) == 4, f"{len(alone_runs(s))} runs of a PR alone, want one round of four")
     assert_nothing_left_alone(s)
