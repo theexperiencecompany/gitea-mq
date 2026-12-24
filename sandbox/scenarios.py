@@ -516,8 +516,8 @@ def alone_runs(s: Scenario) -> list[dict]:
     return [r for r in runs if r["head_branch"].startswith("gitea-mq-alone/")]
 
 
-def queue_together(s: Scenario, *prs: PR) -> None:
-    """Queue prs behind a batch that is past its join window, so they form one batch, whole from its first build."""
+def queue_together(s: Scenario, *prs: PR) -> PR:
+    """Queue prs behind a batch that is past its join window, so they form one batch, whole from its first build; return that PR."""
     first = s.make_pr("first", {**f(s, "first"), **slow(s, 90)})
     s.wait_green()
     s.label(first)
@@ -526,6 +526,7 @@ def queue_together(s: Scenario, *prs: PR) -> None:
     s.label(*prs)
     s.wait_merged(first)
     s.wait_in_batch(*prs)
+    return first
 
 
 def assert_nothing_left_alone(s: Scenario) -> None:
@@ -538,11 +539,11 @@ def t_culprit_tested_alone(s: Scenario) -> Iterator[None]:
     good = [s.make_pr(k, f(s, k)) for k in "abc"]
     bad = s.make_pr("bad", {"FAIL_IN_QUEUE": "x\n"})
     yield
-    queue_together(s, *good, bad)
+    first = queue_together(s, *good, bad)
     body = s.wait_ejected(bad)
     check("[lint](" in body and "FAIL_IN_QUEUE" in body, f"eject comment does not name what failed: {body[:400]}")
     s.wait_merged(*good)
-    s.assert_landed(*good)
+    s.assert_landed(first, *good)
     s.assert_tree_tested()
     alone = alone_runs(s)
     check(len(alone) == 8, f"{len(alone)} runs of a PR alone, want two for each of four")
@@ -560,10 +561,10 @@ def u_fail_only_together(s: Scenario) -> Iterator[None]:
     """Neither fails alone, so neither is blamed for it; bisecting lands the first."""
     a, b = s.make_pr("a", {f"half/{RUN_ID}/a": "x\n"}), s.make_pr("b", {f"half/{RUN_ID}/b": "x\n"})
     yield
-    queue_together(s, a, b)
+    first = queue_together(s, a, b)
     s.wait_ejected(b)
     s.wait_merged(a)
-    s.assert_landed(a)
+    s.assert_landed(first, a)
     s.assert_tree_tested()
     check(len(alone_runs(s)) == 4, f"{len(alone_runs(s))} runs of a PR alone, want one round of four")
     assert_nothing_left_alone(s)
@@ -573,9 +574,9 @@ def v_flaky_failure(s: Scenario) -> Iterator[None]:
     """The first build fails for no reason: nobody loses their place."""
     a, b = s.make_pr("a", {f"flaky/{RUN_ID}": "x\n"}), s.make_pr("b", f(s, "b"))
     yield
-    queue_together(s, a, b)
+    first = queue_together(s, a, b)
     s.wait_merged(a, b)
-    s.assert_landed(a, b)
+    s.assert_landed(first, a, b)
     s.assert_tree_tested()
     check(len(alone_runs(s)) == 4, f"{len(alone_runs(s))} runs of a PR alone: the first build did not fail")
     told_off = [c for p in (a, b) for c in s.bot_comments(p) if c.startswith("❌")]
