@@ -41,11 +41,21 @@ type App struct {
 // NewApp wires the process. joinWindow is how long a PR may join a batch that
 // already tests; the clock stands still, so it is either always or never.
 func NewApp(db *DB, g *GitHub, joinWindow time.Duration) *App {
+	return newApp(db, g, joinWindow, 2, "")
+}
+
+// NewBlamingApp wires it with GITEA_MQ_BLAME_WORKFLOW set and one batch at a
+// time, as production runs.
+func NewBlamingApp(db *DB, g *GitHub) *App {
+	return newApp(db, blaming{g}, 0, 1, "ci.yml")
+}
+
+func newApp(db *DB, g forge.Forge, joinWindow time.Duration, parallel int, blameWorkflow string) *App {
 	svc := queue.NewService(db)
 	const checkTimeout = 75 * time.Minute
 	e := &batch.Engine{
 		Forge: g, Queue: svc, Owner: Owner, Repo: Repo, RepoID: repoID,
-		BatchMax: 5, JoinWindow: joinWindow, SquashEach: true, Parallel: 2,
+		BatchMax: 5, JoinWindow: joinWindow, SquashEach: true, Parallel: parallel, BlameWorkflow: blameWorkflow,
 		FailFast: true, RequeueOnPush: true, CheckTimeout: checkTimeout, MergeLabel: Label,
 		StackMergedPollAttempts: 1,
 	}

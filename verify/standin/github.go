@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/Mic92/gitea-mq/internal/forge"
+	"github.com/Mic92/gitea-mq/internal/merge"
 	"github.com/Mic92/gitea-mq/internal/store/pg"
 	"github.com/theexperiencecompany/tla-go/tla"
 )
@@ -67,6 +68,9 @@ type Run struct {
 	Conclusion string
 	// Delivered is set once GitHub sent the webhook.
 	Delivered bool
+	// Alone is a run of only the failed checks on one PR (blame.go); it says
+	// nothing about the others, so it makes no build green.
+	Alone bool
 }
 
 // GitHub is the repository, its PRs, and CI runs.
@@ -91,6 +95,8 @@ type GitHub struct {
 
 	// Broken are the sets of changes that make CI red together.
 	Broken [][]Change
+	// Flukes is how many runs may still fail for no reason (blame.go).
+	Flukes int
 
 	// Untested lists merges that left master in a state no green build of
 	// the queue contained; Blamed lists PRs ejected for a red build that is
@@ -238,11 +244,11 @@ func changeOf(head string) Change {
 // finish ends a CI run: red when the commit holds changes that break CI.
 func (g *GitHub) finish(r *Run) {
 	r.Conclusion = "success"
-	if r.Check == Gate && g.Red(g.Commits[r.SHA].Tree) {
+	if r.Check == Gate && (g.Red(g.Commits[r.SHA].Tree) || g.fluke(r)) {
 		r.Conclusion = "failure"
 		return
 	}
-	if !slices.ContainsFunc(g.Runs, func(o Run) bool { return o.SHA == r.SHA && o.Conclusion != "success" }) {
+	if !r.Alone && !slices.ContainsFunc(g.Runs, func(o Run) bool { return o.SHA == r.SHA && o.Conclusion != "success" }) {
 		g.Green[fmt.Sprint(g.Commits[r.SHA].Tree)] = true
 	}
 }
@@ -480,7 +486,10 @@ func (g *GitHub) BuildLinear(_ context.Context, _, _, base string, picks []forge
 		b.tip = fmt.Sprintf("b%d", g.Pushes)
 		g.Commits[b.tip] = Commit{Tree: tree, On: at}
 		g.Branches[branch] = b.tip
-		g.Runs = append(g.Runs, Run{SHA: b.tip, Check: Gate}, Run{SHA: b.tip, Check: Title})
+		// CI starts on the queue's own branches only.
+		if strings.HasPrefix(branch, merge.BranchPrefix) {
+			g.Runs = append(g.Runs, Run{SHA: b.tip, Check: Gate}, Run{SHA: b.tip, Check: Title})
+		}
 		g.forget()
 		return b, nil
 	})

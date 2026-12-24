@@ -424,7 +424,7 @@ func (db *DB) runBatch(name string, a []any) (result, error) {
 func own(b pg.Batch) pg.Batch {
 	b.MemberIds, b.CurrentIds = slices.Clone(b.MemberIds), slices.Clone(b.CurrentIds)
 	b.LandedIds, b.EjectedIds = slices.Clone(b.LandedIds), slices.Clone(b.EjectedIds)
-	b.Pending = slices.Clone(b.Pending)
+	b.Pending, b.Blame = slices.Clone(b.Pending), slices.Clone(b.Blame)
 	return b
 }
 
@@ -468,7 +468,7 @@ func (db *DB) saveBatch(a []any) (result, error) {
 		b.BranchName, b.BranchSha = a[6].(pgtype.Text), a[7].(pgtype.Text)
 		b.Builds, b.FfRetries, b.Flaky = a[8].(int32), a[9].(int32), a[10].(bool)
 		b.TestingStartedAt, b.BaseBatchID, b.BaseSha = a[11].(pgtype.Timestamptz), on, a[13].(pgtype.Text)
-		b.StackMerge = a[14].(pgtype.Text)
+		b.StackMerge, b.Blame = a[14].(pgtype.Text), a[15].([]byte)
 		*b = own(*b)
 	})
 	db.Batches = filter(db.Batches, live)

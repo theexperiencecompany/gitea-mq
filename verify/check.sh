@@ -20,4 +20,5 @@ run() {
 run holds
 run rules
 run landing
+run blame
 if [[ "${1:-}" == --full ]]; then run stack; else run stack -time 8m; fi

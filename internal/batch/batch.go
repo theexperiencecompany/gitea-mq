@@ -1632,7 +1632,7 @@ func TimedOut(b *pg.Batch, timeout time.Duration) bool {
 		time.Since(b.TestingStartedAt.Time) > timeout
 }
 
-// LiveBranchNames returns the branch name of every live batch for the repo so
+// LiveBranchNames returns the branches of every live batch for the repo so
 // the orphan-branch reaper can spare them.
 func (e *Engine) LiveBranchNames(ctx context.Context) ([]string, error) {
 	bs, err := e.Queue.ListLiveBatches(ctx, e.RepoID)
@@ -1643,6 +1643,9 @@ func (e *Engine) LiveBranchNames(ctx context.Context) ([]string, error) {
 	for _, b := range bs {
 		if b.BranchName.Valid {
 			out = append(out, b.BranchName.String)
+		}
+		for _, run := range loadBlame(&b).Runs {
+			out = append(out, run.Branch)
 		}
 	}
 	return out, nil

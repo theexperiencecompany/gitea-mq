@@ -333,6 +333,10 @@ func TestBlame_TheFailedBuildDecidesNothingMeanwhile(t *testing.T) {
 	if after := ci.live(); !batch.Blaming(after) || after.Builds != b.Builds || len(ci.runs) != 4 {
 		t.Fatalf("the failed build still decided: %d runs, %+v", len(ci.runs), after)
 	}
+	spare, err := ci.e.LiveBranchNames(ci.ctx)
+	if err != nil || len(spare) != 5 {
+		t.Fatalf("a restart would delete the runs' branches: spares %v, %v", spare, err)
+	}
 	if err := ci.e.ReconcileLive(ci.ctx); err != nil {
 		t.Fatal(err)
 	}

@@ -11,6 +11,7 @@ import (
 
 	"github.com/Mic92/gitea-mq/internal/forge"
 	"github.com/Mic92/gitea-mq/internal/logutil"
+	"github.com/Mic92/gitea-mq/internal/merge"
 	"github.com/Mic92/gitea-mq/internal/metrics"
 	"github.com/Mic92/gitea-mq/internal/monitor"
 	"github.com/Mic92/gitea-mq/internal/store/pg"
@@ -23,10 +24,6 @@ import (
 // random or needs two of the PRs together: the batch is tested once more, and
 // bisected if it fails again. Whenever this cannot give an answer, bisecting
 // does.
-
-// AlonePrefix is the namespace of the branches a PR is tested alone on. It is
-// outside the batch branches' own, whose pushes start the whole CI.
-const AlonePrefix = "gitea-mq-alone/"
 
 const (
 	// Each PR is tested this often at the same time and is ejected only if all
@@ -195,7 +192,7 @@ func (e *Engine) blamedChecks(ctx context.Context, b *pg.Batch, failedCheck stri
 func (e *Engine) testAlone(ctx context.Context, runner forge.RunStarter, b *pg.Batch, ent *pg.QueueEntry, n int, inputs map[string]string) (aloneRun, error) {
 	run := aloneRun{
 		Entry: ent.ID, PR: ent.PrNumber,
-		Branch: fmt.Sprintf("%s%d-%d/%d-%d", AlonePrefix, b.ID, b.Builds, ent.PrNumber, n+1),
+		Branch: fmt.Sprintf("%s%d-%d/%d-%d", merge.AlonePrefix, b.ID, b.Builds, ent.PrNumber, n+1),
 	}
 	var (
 		steps []forge.MergeStep
