@@ -510,6 +510,70 @@ def n_one_culprit_of_three(s: Scenario) -> Iterator[None]:
     s.assert_tree_tested()
 
 
+def alone_runs(s: Scenario) -> list[dict]:
+    """The runs of one PR alone the queue started since the scenario began."""
+    runs = api(f"repos/{REPO}/actions/runs?event=workflow_dispatch&per_page=50&created=>={s.start_time}")["workflow_runs"]
+    return [r for r in runs if r["head_branch"].startswith("gitea-mq-alone/")]
+
+
+def assert_nothing_left_alone(s: Scenario) -> None:
+    left = [r["ref"] for r in api(f"repos/{REPO}/git/matching-refs/heads/gitea-mq-alone/")]
+    check(not left, f"branches of PRs alone left behind: {left}")
+
+
+def t_culprit_tested_alone(s: Scenario) -> Iterator[None]:
+    """Four PRs, one breaks CI: it is found in one round, not by bisecting."""
+    good = [s.make_pr(k, f(s, k)) for k in "abc"]
+    bad = s.make_pr("bad", {"FAIL_IN_QUEUE": "x\n"})
+    yield
+    s.label(*good, bad)
+    s.wait_in_batch(*good, bad)
+    body = s.wait_ejected(bad)
+    check("[lint](" in body and "FAIL_IN_QUEUE" in body, f"eject comment does not name what failed: {body[:400]}")
+    s.wait_merged(*good)
+    s.assert_landed(*good)
+    s.assert_tree_tested()
+    alone = alone_runs(s)
+    check(len(alone) == 8, f"{len(alone)} runs of a PR alone, want two for each of four")
+    for r in alone:
+        jobs = {j["name"]: j["conclusion"] for j in api(f"repos/{REPO}/actions/runs/{r['id']}/jobs")["jobs"]}
+        check(jobs["slow"] == "skipped" and jobs["lint"] != "skipped", f"run {r['id']} ran more than the failed check: {jobs}")
+    batches = {s.batch_of(p) for p in good}
+    check(len(batches) == 1, f"the others landed from batches {batches}, want one")
+    built = [r for r in s.queue_runs() if r["head_branch"] == f"gitea-mq/batch/{batches.pop()}"]
+    s.note(f"batch builds: {len(built)}; runs alone: {len(alone)}")
+    assert_nothing_left_alone(s)
+
+
+def u_fail_only_together(s: Scenario) -> Iterator[None]:
+    """Neither fails alone, so neither is blamed for it; bisecting lands the first."""
+    a, b = s.make_pr("a", {f"half/{RUN_ID}/a": "x\n"}), s.make_pr("b", {f"half/{RUN_ID}/b": "x\n"})
+    yield
+    s.label(a, b)
+    s.wait_in_batch(a, b)
+    s.wait_ejected(b)
+    s.wait_merged(a)
+    s.assert_landed(a)
+    s.assert_tree_tested()
+    check(len(alone_runs(s)) == 4, f"{len(alone_runs(s))} runs of a PR alone, want one round of four")
+    assert_nothing_left_alone(s)
+
+
+def v_flaky_failure(s: Scenario) -> Iterator[None]:
+    """The first build fails for no reason: nobody loses their place."""
+    a, b = s.make_pr("a", {f"flaky/{RUN_ID}": "x\n"}), s.make_pr("b", f(s, "b"))
+    yield
+    s.label(a, b)
+    s.wait_in_batch(a, b)
+    s.wait_merged(a, b)
+    s.assert_landed(a, b)
+    s.assert_tree_tested()
+    told_off = [c for p in (a, b) for c in s.bot_comments(p) if c.startswith("❌")]
+    check(not told_off, f"somebody was ejected for a flake: {told_off}")
+    check(s.batch_of(a) == s.batch_of(b) != "", "they did not land together")
+    assert_nothing_left_alone(s)
+
+
 def o_parallel_batch_after_failure(s: Scenario) -> Iterator[None]:
     bad = s.make_pr("bad", {"LATE_FAIL_IN_QUEUE": "x\n", **slow(s, 150)})
     good = s.make_pr("good", f(s, "good"))
@@ -662,7 +726,7 @@ SCENARIOS = {
         k_master_moves_mid_stack, l_stack_middle_fails, m_lower_member_pushed, n_one_culprit_of_three,
         o_parallel_batch_after_failure, p_restarts, q_label_removed_and_closed, r_fixed_after_ejection,
         hs_stack_unresolved_thread, h2_thread_mid_batch, h3_stack_thread_mid_batch, s_check_rerun_mid_batch,
-        s2_check_rerun_goes_red,
+        s2_check_rerun_goes_red, t_culprit_tested_alone, u_fail_only_together, v_flaky_failure,
     )
 }
 

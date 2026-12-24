@@ -5,6 +5,7 @@ production's configuration; only instance settings (App, repo, database,
 polling) are the sandbox's own. Secret values are never printed.
 """
 
+import os
 import pathlib
 import secrets
 import subprocess
@@ -19,7 +20,7 @@ PROD = ("rex-oracle", "/opt/gitea-mq/.env")
 # Behaviour settings copied from production. Anything else production sets is
 # instance-specific or secret and stays there.
 FROM_PROD = {
-    "GITEA_MQ_BATCH_MAX", "GITEA_MQ_BATCH_JOIN_WINDOW", "GITEA_MQ_BATCH_LAND", "GITEA_MQ_BATCH_LINEAR",
+    "GITEA_MQ_BLAME_WORKFLOW", "GITEA_MQ_BATCH_MAX", "GITEA_MQ_BATCH_JOIN_WINDOW", "GITEA_MQ_BATCH_LAND", "GITEA_MQ_BATCH_LINEAR",
     "GITEA_MQ_BATCH_PARALLEL", "GITEA_MQ_BISECT_MAX_STEPS", "GITEA_MQ_CHECK_TIMEOUT", "GITEA_MQ_EJECT_HINT",
     "GITEA_MQ_FAIL_FAST", "GITEA_MQ_FAIL_FAST_IGNORE", "GITEA_MQ_LABEL_PREFIX", "GITEA_MQ_MERGE_LABEL",
     "GITEA_MQ_PRIORITY_LABEL", "GITEA_MQ_REQUEUE_ON_PUSH", "GITEA_MQ_REQUIRED_CHECKS",
@@ -47,7 +48,13 @@ def prod_settings() -> list[str]:
             lines.append(line)
         elif key and not key.startswith("#") and key not in PROD_ONLY:
             sys.exit(f"production sets {key}, which deploy.py neither copies nor knows is instance-only: classify it")
-    print("from production: " + ", ".join(sorted(ln.split("=", 1)[0] for ln in lines)))
+    # A setting on trial before production has it: SANDBOX_SET="KEY=value ...".
+    for line in os.environ.get("SANDBOX_SET", "").split():
+        key = line.split("=", 1)[0]
+        if key not in FROM_PROD:
+            sys.exit(f"SANDBOX_SET: {key} is not a behaviour setting")
+        lines = [ln for ln in lines if ln.split("=", 1)[0] != key] + [line]
+    print("from production, then SANDBOX_SET: " + ", ".join(sorted(ln.split("=", 1)[0] for ln in lines)))
     return lines
 
 

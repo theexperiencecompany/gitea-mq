@@ -7,13 +7,27 @@
 #                       a re-run of the PR's own CI sleeps three times that
 #   FAIL_ON_RERUN       in the tree: a re-run of the PR's own CI fails at once
 #   LATE_FAIL_IN_QUEUE  in the tree: the slow lane fails after that sleep
+#   half/<any>/a and b  in the tree together: the lint lane fails, only on a queue build
+#   flaky/<any>         added by a batch: the lint lane fails on the batch's first build
+# A dispatch with `only` is the queue testing one PR alone, on those checks.
 name: CI
 on:
   pull_request:
   push:
     branches: ["gitea-mq/**"]
+  workflow_dispatch:
+    inputs:
+      base:
+        type: string
+        required: true
+      only:
+        type: string
+        required: true
 permissions:
   contents: read
+  actions: read
+env:
+  IN_QUEUE: ${{ github.event_name != 'pull_request' }}
 jobs:
   title:
     name: Validate PR Title
@@ -22,20 +36,35 @@ jobs:
     steps:
       - run: echo ok
   lint:
+    if: ${{ !inputs.only || contains(fromJSON(inputs.only), 'lint') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
       - name: Fail on demand
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           if [ -e FAIL ]; then echo "::error file=FAIL::FAIL is in the tree"; exit 1; fi
-          if [ -e FAIL_IN_QUEUE ] && [ "$GITHUB_EVENT_NAME" = push ]; then
+          if [ -e FAIL_IN_QUEUE ] && [ "$IN_QUEUE" = true ]; then
             echo "::error file=FAIL_IN_QUEUE::FAIL_IN_QUEUE is in the batch"; exit 1
+          fi
+          for half in half/*/a; do
+            if [ -e "$half" ] && [ -e "${half%a}b" ] && [ "$IN_QUEUE" = true ]; then
+              echo "::error file=$half::both halves are in the batch"; exit 1
+            fi
+          done
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ -n "$(git diff --name-only --diff-filter=A origin/master...HEAD -- flaky/)" ]; then
+            builds=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?event=push&branch=$GITHUB_REF_NAME" --jq .total_count)
+            if [ "$builds" = 1 ]; then echo "::error file=flaky::bad luck"; exit 1; fi
           fi
           if [ -e FAIL_ON_RERUN ] && [ "$GITHUB_EVENT_NAME" = pull_request ] && [ "$GITHUB_RUN_ATTEMPT" -gt 1 ]; then
             echo "::error file=FAIL_ON_RERUN::this is a re-run"; exit 1
           fi
   slow:
+    if: ${{ !inputs.only || contains(fromJSON(inputs.only), 'slow') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -43,7 +72,7 @@ jobs:
         with:
           fetch-depth: 0
       - name: Sleep, then fail, on demand
-        if: github.event_name == 'push' || github.run_attempt > 1
+        if: github.event_name != 'pull_request' || github.run_attempt > 1
         run: |
           secs=$(git diff --name-only --diff-filter=A origin/master...HEAD -- slow/ | xargs -r cat | sort -n | tail -1)
           secs=${secs:-0}
@@ -58,4 +87,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
-      - run: test "${{ needs.lint.result }}" = success && test "${{ needs.slow.result }}" = success
+      - run: |
+          for result in "${{ needs.lint.result }}" "${{ needs.slow.result }}"; do
+            test "$result" = success || { test "$result" = skipped && test -n "${{ inputs.only }}"; }
+          done
