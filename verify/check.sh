@@ -21,4 +21,5 @@ run holds
 run rules
 run landing
 run blame
+run linked -time 8m
 if [[ "${1:-}" == --full ]]; then run stack; else run stack -time 8m; fi
