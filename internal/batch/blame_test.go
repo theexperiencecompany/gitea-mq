@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Mic92/gitea-mq/internal/batch"
 	"github.com/Mic92/gitea-mq/internal/forge"
@@ -172,6 +173,23 @@ func TestBlame_ThePRThatFailsAloneIsEjectedAndTheRestIsTestedTogether(t *testing
 	if n := len(ci.branchesLeft()); n != 0 {
 		t.Fatalf("branches left: %v", ci.branchesLeft())
 	}
+}
+
+func TestBlame_TheCulpritsPlaceStaysEmpty(t *testing.T) {
+	ci := blameSetup(t, 10, 20, 30)
+	ci.e.BatchMax = 3
+	enqueue(t, ci.e, 40)
+	ci.fail(unitTests)
+	ci.alone(1, 10, passedRun(), passedRun())
+	ci.alone(1, 20, failedRun(unitTests, "test_a"), failedRun(unitTests, "test_a"))
+	ci.alone(1, 30, passedRun(), passedRun())
+	ci.poll()
+
+	ci.e.JoinWindow = time.Hour
+	if err := ci.e.JoinLate(context.Background(), "main"); err != nil {
+		t.Fatal(err)
+	}
+	ci.wantTesting("after the culprit left", 10, 30)
 }
 
 func (ci *aloneCI) branchesLeft() []string {
