@@ -267,7 +267,8 @@ func (e *Engine) FormAndBuild(ctx context.Context, targetBranch string) (*pg.Bat
 // JoinLate adds queued PRs to the live batch of targetBranch while its build
 // is younger than JoinWindow, then rebuilds the batch branch with them. Stack
 // tops never join and are never joined, and a batch that has begun to bisect
-// or land is left alone.
+// or land, or has lost a member, is left alone: its rebuild restarts the
+// window, so each ejection would let in another untested PR.
 func (e *Engine) JoinLate(ctx context.Context, targetBranch string) error {
 	if e.JoinWindow <= 0 {
 		return nil
@@ -318,7 +319,7 @@ func (e *Engine) joinable(b *pg.Batch) bool {
 		time.Since(b.TestingStartedAt.Time) < e.JoinWindow &&
 		len(loadPending(b.Pending)) == 0 && len(b.LandedIds) == 0 &&
 		!Blaming(b) && !loadBlame(b).Spent &&
-		len(b.CurrentIds)+len(b.EjectedIds) == len(b.MemberIds)
+		len(b.CurrentIds) == len(b.MemberIds)
 }
 
 // joiners picks the queued entries, in queue order, that may join: at most

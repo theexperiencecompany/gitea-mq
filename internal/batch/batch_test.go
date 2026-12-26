@@ -923,3 +923,19 @@ func TestJoinLate_NoJoinDuringBisection(t *testing.T) {
 		t.Fatalf("joined during bisection: batch=%+v #30=%+v", b, ent)
 	}
 }
+
+func TestJoinLate_NoRefillAfterAMemberLeft(t *testing.T) {
+	e, _, svc, ctx, b := joinSetup(t, time.Hour, 5, 30)
+	gone := b.CurrentIds[1]
+	if err := e.OnMemberRemoved(ctx, "main", b.ID, gone); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.JoinLate(ctx, "main"); err != nil {
+		t.Fatal(err)
+	}
+	b = mustLive(t, svc, ctx, e.RepoID)
+	ent, _ := svc.GetEntry(ctx, e.RepoID, 30)
+	if len(b.CurrentIds) != 1 || b.Builds != 2 || ent.State != pg.EntryStateQueued {
+		t.Fatalf("batch refilled after a member left: batch=%+v #30=%+v", b, ent)
+	}
+}

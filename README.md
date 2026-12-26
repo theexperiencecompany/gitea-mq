@@ -156,7 +156,8 @@ With `GITEA_MQ_BATCH_JOIN_WINDOW` set, a PR enqueued while the live batch is
 younger than the window joins it instead of waiting: the batch branch is
 rebuilt with the newcomer and its CI restarts. Joining stops once the batch
 holds `BATCH_MAX` PRs, never involves a stack top (on either side), and never
-happens once the batch has started bisecting or landing. Each join restarts the
+happens once the batch has started bisecting or landing, or has lost a member:
+an ejected PR's place stays empty, so the PRs that passed land on the next build. Each join restarts the
 window, so keep it short relative to your CI time.
 
 ### Linear history
