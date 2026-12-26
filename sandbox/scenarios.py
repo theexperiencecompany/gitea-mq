@@ -559,6 +559,24 @@ def t_culprit_tested_alone(s: Scenario) -> Iterator[None]:
     assert_nothing_left_alone(s)
 
 
+def w_place_of_the_ejected_stays_empty(s: Scenario) -> Iterator[None]:
+    """A PR queued while the culprit is looked for waits: it does not take the culprit's place."""
+    good = [s.make_pr(k, f(s, k)) for k in "ab"]
+    bad = s.make_pr("bad", {"FAIL_IN_QUEUE": "x\n"})
+    late = s.make_pr("late", f(s, "late"))
+    yield
+    queue_together(s, *good, bad)
+    s.wait("the runs of each PR alone", lambda: bool(alone_runs(s)), 600)
+    s.label(late)
+    s.wait_ejected(bad)
+    s.wait_merged(*good, late)
+    s.assert_tree_tested()
+    batches = {s.batch_of(p) for p in good}
+    check(len(batches) == 1, f"the good PRs landed from batches {batches}, want one")
+    check(s.batch_of(late) not in batches, f"the late PR landed from batch {s.batch_of(late)}, in the ejected PR's place")
+    s.note(f"good from batch {batches}, late from {s.batch_of(late)}")
+
+
 def u_fail_only_together(s: Scenario) -> Iterator[None]:
     """Neither fails alone, so neither is blamed for it; bisecting lands one and ejects the other."""
     a, b = s.make_pr("a", {f"half/{RUN_ID}/a": "x\n"}), s.make_pr("b", {f"half/{RUN_ID}/b": "x\n"})
@@ -739,7 +757,7 @@ SCENARIOS = {
         k_master_moves_mid_stack, l_stack_middle_fails, m_lower_member_pushed, n_one_culprit_of_three,
         o_parallel_batch_after_failure, p_restarts, q_label_removed_and_closed, r_fixed_after_ejection,
         hs_stack_unresolved_thread, h2_thread_mid_batch, h3_stack_thread_mid_batch, s_check_rerun_mid_batch,
-        s2_check_rerun_goes_red, t_culprit_tested_alone, u_fail_only_together, v_flaky_failure,
+        s2_check_rerun_goes_red, t_culprit_tested_alone, w_place_of_the_ejected_stays_empty, u_fail_only_together, v_flaky_failure,
     )
 }
 
