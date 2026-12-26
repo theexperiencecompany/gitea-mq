@@ -621,7 +621,12 @@ func stackFor(f *fakeForge, top int64) {
 			{Number: top, HeadSHA: fmt.Sprintf("sha%d", top)},
 		}}, nil
 	}
-	f.IsUpToDateFn = func(_ context.Context, _, _, _, head string) (bool, error) {
+	lower := []string{fmt.Sprintf("sha%d", top-2), fmt.Sprintf("sha%d", top-1)}
+	f.IsUpToDateFn = func(_ context.Context, _, _, base, head string) (bool, error) {
+		// A stack's top branch grows from the ones below it.
+		if head == fmt.Sprintf("sha%d", top) && slices.Contains(lower, base) {
+			return true, nil
+		}
 		return strings.Contains(head, f.target), nil
 	}
 }

@@ -199,6 +199,25 @@ func (g *GitHub) land(prs ...int64) {
 	}
 }
 
+// holds reports whether a PR's branch, at head, contains another PR's head.
+func (g *GitHub) holds(head, below string) bool {
+	want := changeOf(below)
+	for n := changeOf(head).PR; g.PRs[n] != nil && g.PRs[n].On != 0 && g.PRs[n].Holds != 0; n = g.PRs[n].On {
+		if (Change{g.PRs[n].On, g.PRs[n].Holds}) == want {
+			return true
+		}
+	}
+	return false
+}
+
+// Link puts top on below in a stack, as `gh stack link` does: no branch
+// changes, so top does not contain below.
+func (g *GitHub) Link(below, top int64) {
+	if g.PRs[below].Open && g.PRs[top].Open {
+		g.PRs[top].On = below
+	}
+}
+
 // linear reports whether each member of the stack contains the one below as it
 // is now.
 func (g *GitHub) linear(top int64) bool {
@@ -626,7 +645,7 @@ func (g *GitHub) IsUpToDate(_ context.Context, _, _, base, head string) (bool, e
 	return tla.Call(tla.Read("github compare", base, head), func() (bool, error) {
 		g.settle()
 		if base != Master {
-			return false, nil
+			return g.holds(head, base), nil
 		}
 		for at := head; at != ""; at = g.Commits[at].On {
 			if at == g.MasterAt {
