@@ -577,6 +577,43 @@ def w_place_of_the_ejected_stays_empty(s: Scenario) -> Iterator[None]:
     s.note(f"good from batch {batches}, late from {s.batch_of(late)}")
 
 
+def x_bottom_of_a_stack_mid_batch(s: Scenario) -> Iterator[None]:
+    """A queued PR gets a PR on top while CI runs (GAIA batch 274): the whole batch still lands, on one build."""
+    ps = [s.make_pr(k, {**f(s, k), **(slow(s, 90) if k == "a" else {})}) for k in "abc"]
+    yield
+    s.label(*ps)
+    s.wait_in_batch(*ps)
+    s.wait_building()
+    time.sleep(65)  # past the join window, so nothing rebuilds it
+    before = len(s.queue_runs())
+    top = s.make_pr("top", f(s, "top"), base=ps[1].branch)
+    link(s, [ps[1], top])
+    s.wait_merged(*ps)
+    s.assert_landed(*ps)
+    s.assert_tree_tested()
+    check(len(s.queue_runs()) == before, f"{len(s.queue_runs()) - before} more builds after the stack was linked, want none")
+    check(s.pull(top)["state"] == "open", "the PR on top landed untested")
+    check(not s.bot_comments(ps[1]), f"comments on the stacked PR: {s.bot_comments(ps[1])}")
+
+
+def y_put_on_an_untested_pr_mid_batch(s: Scenario) -> Iterator[None]:
+    """A queued PR is put on top of one that was never queued: it leaves with a reason, the others land."""
+    ps = [s.make_pr(k, {**f(s, k), **(slow(s, 90) if k == "a" else {})}) for k in "abc"]
+    low = s.make_pr("low", f(s, "low"))
+    yield
+    s.label(*ps)
+    s.wait_in_batch(*ps)
+    s.wait_building()
+    time.sleep(65)
+    link(s, [low, ps[1]])
+    body = s.wait_ejected(ps[1])
+    check(f"on top of #{low.number}" in body, f"the comment does not say why: {body[:400]}")
+    s.wait_merged(ps[0], ps[2])
+    s.assert_landed(ps[0], ps[2])
+    s.assert_tree_tested()
+    check(s.pull(low)["state"] == "open", "the untested PR below landed")
+
+
 def u_fail_only_together(s: Scenario) -> Iterator[None]:
     """Neither fails alone, so neither is blamed for it; bisecting lands one and ejects the other."""
     a, b = s.make_pr("a", {f"half/{RUN_ID}/a": "x\n"}), s.make_pr("b", {f"half/{RUN_ID}/b": "x\n"})
@@ -757,7 +794,8 @@ SCENARIOS = {
         k_master_moves_mid_stack, l_stack_middle_fails, m_lower_member_pushed, n_one_culprit_of_three,
         o_parallel_batch_after_failure, p_restarts, q_label_removed_and_closed, r_fixed_after_ejection,
         hs_stack_unresolved_thread, h2_thread_mid_batch, h3_stack_thread_mid_batch, s_check_rerun_mid_batch,
-        s2_check_rerun_goes_red, t_culprit_tested_alone, w_place_of_the_ejected_stays_empty, u_fail_only_together, v_flaky_failure,
+        s2_check_rerun_goes_red, t_culprit_tested_alone, w_place_of_the_ejected_stays_empty,
+        x_bottom_of_a_stack_mid_batch, y_put_on_an_untested_pr_mid_batch, u_fail_only_together, v_flaky_failure,
     )
 }
 
