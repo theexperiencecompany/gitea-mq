@@ -160,6 +160,15 @@ happens once the batch has started bisecting or landing, or has lost a member:
 an ejected PR's place stays empty, so the PRs that passed land on the next build. Each join restarts the
 window, so keep it short relative to your CI time.
 
+### PRs stacked while queued
+
+GitHub refuses the plain merge of a PR that is in a stack. In
+`GITEA_MQ_BATCH_LAND=squash-each` mode, stacks are looked up again just before a
+batch lands. A PR that was put in a stack meanwhile lands through the stack
+merge, with the rest of its batch and without a new build. If it now sits on a
+PR that its tested head does not contain, landing it would land that one
+untested, so it is ejected with a comment and the others are tested again.
+
 ### Linear history
 
 With `GITEA_MQ_BATCH_LINEAR=true`, gitea-mq builds the batch branch in its own
