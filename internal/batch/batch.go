@@ -663,13 +663,20 @@ func (e *Engine) HandlePass(ctx context.Context, b *pg.Batch) error {
 	}
 	// A stack merge the forge still runs is past the point of return: nothing
 	// below may eject the stack or start another landing before it ends.
-	if len(entries) == 1 {
+	if len(entries) > 0 {
 		pending, err := e.stackMergePending(ctx, b, entries[0].PrNumber)
 		if err != nil {
 			return err
 		}
-		if pending {
+		switch {
+		case pending && len(entries) == 1:
 			return e.landStack(ctx, b, &entries[0], true)
+		case pending:
+			return nil
+		case b.StackMerge.Valid && len(entries) > 1:
+			// It ended after the landing stopped waiting for it, so the target may
+			// have moved: whatever it did, the PRs still open are tested again.
+			return e.rebuild(ctx, b)
 		}
 	}
 	// The fast-forward below skips the forge's dependency check.
@@ -808,6 +815,17 @@ func (e *Engine) landSquashEach(ctx context.Context, b *pg.Batch, entries []pg.Q
 		}
 		return e.next(ctx, b)
 	}
+	keep, err := e.ejectStackedOnUntested(ctx, b, entries)
+	switch {
+	case err != nil:
+		return err
+	case len(keep) == 0:
+		b.CurrentIds = nil
+		return e.next(ctx, b)
+	case len(keep) < len(entries):
+		b.CurrentIds = ids(keep)
+		return e.rebuild(ctx, b)
+	}
 	testedTree, err := sl.CommitTree(ctx, e.Owner, e.Repo, tested)
 	if err != nil {
 		return err
@@ -827,7 +845,12 @@ func (e *Engine) landSquashEach(ctx context.Context, b *pg.Batch, entries []pg.Q
 			logutil.WarnIfErr(e.Forge.SetMQStatus(ctx, e.Owner, e.Repo, ent.PrHeadSha, forge.MQStatus{
 				State: pg.CheckStateSuccess, Description: desc, TargetURL: e.prURL(ent.PrNumber),
 			}), "set mq status failed", "pr", ent.PrNumber)
-			if _, err := sl.SquashMerge(ctx, e.Owner, e.Repo, ent.PrNumber, ent.PrHeadSha); err != nil {
+			done, err := e.squashMember(ctx, sl, b, ent, desc)
+			if err == nil && !done {
+				// Still merging: the next poll looks again before anything else lands.
+				return nil
+			}
+			if err != nil {
 				var refused *forge.MergeRefusedError
 				if errors.As(err, &refused) {
 					pushed, err := e.headMoved(ctx, ent)
@@ -860,6 +883,117 @@ func (e *Engine) landSquashEach(ctx context.Context, b *pg.Batch, entries []pg.Q
 	// The PRs are merged either way: a failed read must not stop the queue.
 	logutil.WarnIfErr(e.verifyLandedTree(ctx, b, testedTree, landed), "verify landed tree failed", "batch", b.ID)
 	return e.finish(ctx, b, build)
+}
+
+// squashMember squash-merges one member of a green batch, pinned to its tested
+// head. The forge refuses the plain merge of a PR that was put in a stack while
+// it was queued, so that one goes through the stack merge, with whatever is
+// still open below it. It reports false while that merge still runs.
+func (e *Engine) squashMember(ctx context.Context, sl forge.SquashLander, b *pg.Batch, ent *pg.QueueEntry, desc string) (bool, error) {
+	members, err := e.stackMembers(ctx, ent)
+	if err != nil {
+		return false, fmt.Errorf("resolve stack of PR #%d: %w", ent.PrNumber, err)
+	}
+	if len(members) == 0 {
+		_, err := sl.SquashMerge(ctx, e.Owner, e.Repo, ent.PrNumber, ent.PrHeadSha)
+		return err == nil, err
+	}
+	if m, err := e.untestedBelow(ctx, ent, members); err != nil {
+		return false, err
+	} else if m != nil {
+		return false, &forge.MergeRefusedError{Number: ent.PrNumber, Message: fmt.Sprintf("It was put on top of #%d while it landed.", m.Number)}
+	}
+	for _, m := range members {
+		logutil.WarnIfErr(e.Forge.SetMQStatus(ctx, e.Owner, e.Repo, m.HeadSHA, forge.MQStatus{
+			State: pg.CheckStateSuccess, Description: desc, TargetURL: e.prURL(m.Number),
+		}), "set mq status failed", "pr", m.Number)
+	}
+	slog.Info("batch member was stacked while queued; merging it through its stack", "batch", b.ID, "pr", ent.PrNumber, "members", stackNumbers(members))
+	b.StackMerge = pgtype.Text{Valid: true}
+	if err := e.Queue.SaveBatch(ctx, b); err != nil {
+		return false, err
+	}
+	if err := sl.SquashMergeStack(ctx, e.Owner, e.Repo, ent.PrNumber, ent.PrHeadSha); err != nil {
+		if refusal(err) == nil {
+			err = &forge.MergeRefusedError{Number: ent.PrNumber, Message: err.Error()}
+		}
+		return false, err
+	}
+	if r, ok := e.Forge.(forge.MergeResulter); ok {
+		b.StackMerge.String = r.MergeID(e.Owner, e.Repo, ent.PrNumber)
+		if err := e.Queue.SaveBatch(ctx, b); err != nil {
+			return false, err
+		}
+	}
+	w, err := e.awaitStackMerged(ctx, ent.PrNumber, members)
+	switch {
+	case err != nil:
+		return false, fmt.Errorf("await stack merge of PR #%d: %w", ent.PrNumber, err)
+	case len(w.open) == 0:
+		b.StackMerge = pgtype.Text{}
+		return true, nil
+	case w.result != nil && w.result.Status == forge.MergePending:
+		slog.Warn("stack merge still running; the next poll looks again", "batch", b.ID, "pr", ent.PrNumber, "waited", w.waited)
+		return false, nil
+	}
+	msg := fmt.Sprintf("The stack merge ended without merging it (waited %s).", w.waited.Round(time.Second))
+	if w.result != nil && w.result.Message != "" {
+		msg = w.result.Message
+	}
+	return false, &forge.MergeRefusedError{Number: ent.PrNumber, Message: msg}
+}
+
+// untestedBelow returns the lowest PR under ent in its stack whose head ent's
+// tested head does not contain, so no build held it; nil when there is none.
+func (e *Engine) untestedBelow(ctx context.Context, ent *pg.QueueEntry, members []forge.StackPR) (*forge.StackPR, error) {
+	for i := range members {
+		if members[i].Number == ent.PrNumber {
+			continue
+		}
+		in, err := e.Forge.IsUpToDate(ctx, e.Owner, e.Repo, members[i].HeadSHA, ent.PrHeadSha)
+		if err != nil {
+			return nil, fmt.Errorf("check #%d is in the tested head of #%d: %w", members[i].Number, ent.PrNumber, err)
+		}
+		if !in {
+			return &members[i], nil
+		}
+	}
+	return nil, nil
+}
+
+// ejectStackedOnUntested takes out every PR that was put on top of a PR its
+// build never held: the stack merge would land that one untested. It returns
+// the others.
+func (e *Engine) ejectStackedOnUntested(ctx context.Context, b *pg.Batch, entries []pg.QueueEntry) ([]pg.QueueEntry, error) {
+	var keep []pg.QueueEntry
+	for i := range entries {
+		ent := &entries[i]
+		members, err := e.stackMembers(ctx, ent)
+		if err != nil {
+			return nil, fmt.Errorf("resolve stack of PR #%d: %w", ent.PrNumber, err)
+		}
+		m, err := e.untestedBelow(ctx, ent, members)
+		if err != nil {
+			return nil, err
+		}
+		if m == nil {
+			keep = append(keep, *ent)
+			continue
+		}
+		if pushed, err := e.headMoved(ctx, ent); err != nil {
+			return nil, err
+		} else if pushed && e.RequeueOnPush {
+			// Restacked and pushed: it re-enters by itself at the new head.
+			e.dropPushed(ctx, b, ent)
+			continue
+		}
+		slog.Warn("batch member is stacked on an untested PR", "batch", b.ID, "pr", ent.PrNumber, "below", m.Number)
+		e.eject(ctx, b, ent, metrics.ReasonNotMergeable, pg.CheckStateError, fmt.Sprintf("Stacked on #%d, which was not tested", m.Number),
+			fmt.Sprintf("⚠️ Removed from merge queue: this PR now sits on top of #%d in a stack, and its branch does not contain #%d's head `%s`, "+
+				"so they were never tested together. Restack (`gh stack rebase`), push, then queue the top PR of the stack; "+
+				"or take this PR out of the stack and queue it again.", m.Number, m.Number, m.HeadSHA))
+	}
+	return keep, nil
 }
 
 // verifyLandedTree checks, after squash merges, that the target's tree is
@@ -912,8 +1046,16 @@ func (e *Engine) ejectRefused(ctx context.Context, b *pg.Batch, ent *pg.QueueEnt
 	slog.Error("batch member refused by the forge", "batch", b.ID, "pr", ent.PrNumber, "status", refused.Status,
 		"permission", refused.Permission, "message", refused.Message)
 	e.eject(ctx, b, ent, reason, pg.CheckStateError, status,
-		fmt.Sprintf("❌ Removed from merge queue: the forge refused to merge this PR (HTTP %d):\n\n```\n%s\n```\n\n%s%s",
-			refused.Status, refused.Message, hint, extra))
+		fmt.Sprintf("❌ Removed from merge queue: the forge refused to merge this PR%s:\n\n```\n%s\n```\n\n%s%s",
+			httpStatus(refused.Status), refused.Message, hint, extra))
+}
+
+// httpStatus names the status of a refusal; a background merge has none.
+func httpStatus(code int) string {
+	if code == 0 {
+		return ""
+	}
+	return fmt.Sprintf(" (HTTP %d)", code)
 }
 
 // refusal returns err's *forge.MergeRefusedError, or nil.
@@ -1097,6 +1239,16 @@ func (e *Engine) landStack(ctx context.Context, b *pg.Batch, ent *pg.QueueEntry,
 	}
 	// The stack merge lands each member's current head, which must be what
 	// was tested: a member pushed without a restack is not in the build.
+	if e.SquashEach && !requested {
+		keep, err := e.ejectStackedOnUntested(ctx, b, []pg.QueueEntry{*ent})
+		if err != nil {
+			return err
+		}
+		if len(keep) == 0 {
+			b.CurrentIds = nil
+			return e.next(ctx, b)
+		}
+	}
 	for _, m := range members {
 		if e.SquashEach || requested {
 			break
@@ -1599,13 +1751,13 @@ func (e *Engine) OnMemberRemoved(ctx context.Context, targetBranch string, batch
 	}
 	id := entryID
 	wasCurrent := slices.Contains(b.CurrentIds, id)
-	// A stack always lands alone in its batch.
-	if wasCurrent && len(b.CurrentIds) == 1 {
+	// The merge is of the first member: those landed before it have left.
+	if wasCurrent && b.StackMerge.Valid {
 		entries, err := e.Queue.GetEntriesByIDs(ctx, b.CurrentIds)
 		if err != nil {
 			return err
 		}
-		if len(entries) == 1 {
+		if len(entries) > 0 {
 			merging, err := e.stackMergePending(ctx, b, entries[0].PrNumber)
 			if err != nil {
 				return err
